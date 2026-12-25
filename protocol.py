@@ -8,7 +8,7 @@ anything the radio loses and keeps messages in order.
 Nobody ever sends positions per frame: a walk is one 3-byte message and every
 client runs the same pathfinder locally.
 """
-import random
+import random, time
 from collections import deque
 import RNS
 
@@ -216,21 +216,74 @@ class Msg(RNS.MessageBase):
         self.data = raw
 
 
-class Outbox:
-    """Queue of frames sent over a reliable Reticulum channel, batched per packet."""
+ACK_AIR = 115           # bytes on the air for the acknowledgement Reticulum sends back per packet
 
-    def __init__(self, link):
+
+def air_size(n):
+    """Bytes on the air for one packet carrying n bytes of ours: Reticulum's header, the link
+    encryption (which pads to 16-byte blocks) and the channel envelope all ride along."""
+    return 67 + 16 * ((n + 6) // 16 + 1)
+
+
+def category(op, loading=False):
+    """Which line of the traffic breakdown a message belongs on (see CATEGORIES)."""
+    if op in (C_WALK, S_WALK):
+        return 0
+    if op in (C_CHAT, S_CHAT, S_WHISPER, S_NOTICE, C_CMD):
+        return 1
+    if op in (S_ROOM, S_SAME, C_GOTO) or (loading and op in (S_FURNI, S_PAINT, S_PORTAL, S_JOIN)):
+        return 3
+    if op in (C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE) \
+            or (op in BUMPS and op != S_JUKE):
+        return 2
+    if op in (S_JOIN, S_LEAVE):
+        return 4
+    if op in (S_ROOMLIST, C_LIST, S_FRIENDS, C_FRIENDS):
+        return 5
+    if op in (C_GAME, S_GAME):
+        return 6
+    if op in (C_HELLO, C_CACHE, S_WELCOME):
+        return 8
+    return 7
+
+
+CATEGORIES = ["movement", "chat and commands", "building", "entering rooms", "people coming and going",
+              "room and friend lists", "games", "avatars and music", "connecting"]
+
+
+class Outbox:
+    """Queue of frames sent over a reliable Reticulum channel.
+
+    Every packet costs at least 83 bytes on the air plus a 115-byte acknowledgement, however
+    little it carries, so small messages are held for a short batching window and sent
+    together. The window follows the link: about 0.15 s on a fast link, up to 1 s over LoRa."""
+
+    def __init__(self, link, window=None):
+        self.link = link
         self.channel = link.get_channel()
         self.channel.register_message_type(Msg)
         self.queue = []
-        self.sent = 0
+        self.fixed = window         # None = follow the link's round-trip time
+        self.first_at = 0.0         # when the oldest waiting frame was queued
+        self.sent = self.packets = self.air = 0
+
+    def window(self):
+        if self.fixed is not None:
+            return self.fixed
+        return min(1.0, 0.15 + (self.link.rtt or 0))
 
     def add(self, f, replace=None):
         if replace:                       # drop a queued frame this one supersedes
             self.queue = [q for q in self.queue if not replace(q)]
+        if not self.queue:
+            self.first_at = time.time()
         self.queue.append(f)
 
     def pump(self):
+        if not self.queue:
+            return
+        if time.time() - self.first_at < self.window() and sum(map(len, self.queue)) < MAX_PACKET:
+            return                        # still inside the batching window
         try:
             while self.queue and self.channel.is_ready_to_send():
                 data = b""
@@ -238,6 +291,8 @@ class Outbox:
                     data += self.queue.pop(0)
                 self.channel.send(Msg(data))
                 self.sent += len(data)
+                self.packets += 1
+                self.air += air_size(len(data))
         except Exception as e:            # link went away mid-send
             RNS.log(f"channel send failed: {e}", RNS.LOG_DEBUG)
 

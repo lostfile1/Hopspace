@@ -43,6 +43,7 @@ LoRa, add your RNode there (use the legal frequency for your region):
 | Friends button, F3 or Ctrl+3 | friends list; click an online friend to join their room |
 | Build button, F4 or Ctrl+4 | build menu |
 | Chat button, F5 or Ctrl+5 | chat log with timestamps (mouse wheel scrolls) |
+| Stats button, F6 or Ctrl+6 | where the radio traffic is going (see below) |
 | Left click a tile | walk there - you start moving at once |
 | Left click a jukebox | next tune / off (10 tunes; everyone in the room hears it) |
 | Left click a game table | open its board |
@@ -123,6 +124,35 @@ Settings are kept in `~/.hopspace/settings.json`. To move the panel shortcuts
 to other keys, edit its `"keys"` entry, for example
 `"keys": {"rooms": "f6", "chat": "f9"}`.
 
+## Watching the radio
+
+The top right corner shows the link: signal bars, signal strength and
+signal-to-noise ratio (when the link is a radio), round-trip time, and bytes
+of game data sent and received.
+
+The **Stats** panel breaks the traffic down by kind (movement, chat, building,
+entering rooms and so on) and estimates what it really cost on the air. That
+estimate matters more than the game-data figure: Reticulum wraps every packet
+in a header and encryption, so a packet costs at least 83 bytes on the air,
+and the other side answers each one with a 115-byte acknowledgement. A 3-byte
+chat line sent alone therefore costs about 200 bytes of airtime.
+
+That is why messages are batched. Small messages wait for a short window and
+leave together in one packet. The window follows the link: about 0.15 s on a
+fast link, up to 1 s over LoRa. Your own avatar still moves instantly. In a
+test scene with three people walking and chatting while a fourth decorated,
+one client received:
+
+| Batching window | Packets | On the air |
+|---|---|---|
+| none | 47 | about 9,900 B |
+| 0.15 s (fast link) | 12 | about 3,200 B |
+| 1 s (LoRa) | 4 | about 1,500 B |
+
+`/batch <seconds>` sets the window by hand on the client and `/batch auto`
+returns to following the link; the server takes `--batch <seconds>`. The
+server also logs its total estimated airtime every 10 minutes.
+
 ## Keys and ownership
 
 Your key is made on first run and kept in `~/.hopspace/key_<name>`. When you
@@ -151,14 +181,15 @@ its state in `~/.hopspace/world.json` (or the folder given with `--data`).
 - Jukebox music, sound effects, lighting and all art are made by each client.
   Nothing is downloaded.
 - Messages go over a Reticulum Channel, which resends lost packets and keeps
-  them in order, and small messages are batched into one packet when the link
-  is busy. If the link itself drops, the client reconnects and returns you to
+  them in order. Small messages are held for a short window and sent together,
+  because every packet carries about 200 bytes of overhead and acknowledgement
+  however small it is (see "Watching the radio"). If the link itself drops, the client reconnects and returns you to
   the room you were in.
 - Every packet stays under 380 bytes, inside Reticulum's link limit.
 
 On a slow LoRa setting expect a second or more of delay for other people's
 actions, and keep rooms to a handful of people - everyone in a room shares
-the same airtime. The client shows bytes sent and received in the top right.
+the same airtime.
 
 ## Files
 

@@ -58,10 +58,11 @@ HELP = [
     "  next item; Shift+right-click turns one already placed. Esc leaves build mode.",
     "Owner: /kick /ban /unban /allow /disallow <name>   /lock  /unlock  /limit <n>  /quiet on|off|auto",
     "Just for you: /sound on|off   /light auto|day|dusk|night   /zoom   /mute <name>  /unmute <name>   F11",
+    "Radio: the Stats button (F6) shows where the traffic goes.  /batch auto|<seconds> sets the batching window.",
 ]
-DEFAULTS = {"sound": True, "light": "auto", "zoom": 1, "muted": [],
-            "keys": {"rooms": "f1", "avatar": "f2", "friends": "f3", "build": "f4", "chat": "f5"}}
-PANEL_OF = {"rooms": "rooms", "avatar": "look", "friends": "friends", "build": "build", "chat": "chat"}
+DEFAULTS = {"sound": True, "light": "auto", "zoom": 1, "muted": [], "batch": "auto",
+            "keys": {"rooms": "f1", "avatar": "f2", "friends": "f3", "build": "f4", "chat": "f5", "stats": "f6"}}
+PANEL_OF = {"rooms": "rooms", "avatar": "look", "friends": "friends", "build": "build", "chat": "chat", "stats": "stats"}
 
 
 def shade(c, k):
@@ -143,6 +144,7 @@ class Net:
     """All Reticulum work; talks to the game through a thread-safe queue."""
 
     aspect_filter = f"{APP_NAME}.{ASPECT}"   # announce handler interface
+    batch = None                             # batching window in seconds; None follows the link
 
     def __init__(self, name, look, dest_hash=None, configdir=None, identity=None):
         self.name, self.look, self.dest_hash = name, look, dest_hash
@@ -150,6 +152,8 @@ class Net:
         self.status = "starting Reticulum..."
         self.link, self.out = None, None
         self.tx = self.rx = 0
+        self.sent_before = [0, 0, 0]
+        self.reset_stats()
         self.gen = 0                 # bumps on every (re)connect so stale callbacks are ignored
         self.history = []            # worlds we came from, for /back
         self.pending_room = None     # room to enter after arriving in another world
@@ -168,6 +172,23 @@ class Net:
             self.identity.to_file(idfile)
         RNS.Transport.register_announce_handler(self)
         threading.Thread(target=self.connect, args=(0,), daemon=True).start()
+
+    def reset_stats(self):
+        self.stats = {"tx": [0] * len(CATEGORIES), "rx": [0] * len(CATEGORIES)}
+        self.packets = [0, 0]        # sent, received
+        self.air = [0, 0]            # estimated bytes on the air: sent, received
+        self.since = time.time()
+        self.delay = None            # seconds from our last walk to the server's confirmation
+
+    def signal(self):
+        """(rssi dBm, snr dB, quality %) from the radio, each None when the link is not a radio."""
+        l = self.link
+        if not l:
+            return None, None, None
+        try:
+            return l.get_rssi(), l.get_snr(), l.get_q()
+        except Exception:
+            return None, None, None
 
     def received_announce(self, destination_hash, announced_identity, app_data):
         if self.dest_hash is None:
@@ -215,7 +236,10 @@ class Net:
     def on_up(self, link, gen):
         if gen != self.gen:
             return link.teardown()
-        self.out = Outbox(link)
+        self.sent_before = [0, 0, 0]         # bytes, packets, air already counted from this link
+        self.out = Outbox(link, self.batch)
+        if hasattr(link, "track_phy_stats"):
+            link.track_phy_stats(True)       # ask Reticulum to keep signal strength for this link
         self.out.channel.add_message_handler(lambda m: self.on_message(m, gen))
         self.status = "connected"
         # which rooms we already hold a copy of (3 bytes each), so the server can skip resending them
@@ -236,6 +260,9 @@ class Net:
     def on_message(self, msg, gen):
         if gen == self.gen:
             self.rx += len(msg.data)
+            self.packets[1] += 1
+            self.air[1] += air_size(len(msg.data))
+            self.air[0] += ACK_AIR           # we acknowledge every packet we receive
             for op, p in unpack(msg.data):
                 self.events.put((op, p))
         return True
@@ -243,11 +270,17 @@ class Net:
     def send(self, op, payload=b""):
         if self.out:                 # queued here, sent by pump() on the main thread
             self.out.add(frame(op, payload))
+            self.stats["tx"][category(op)] += len(payload) + 2
 
     def pump(self):
         if self.out:
-            self.out.pump()
-            self.tx = self.out.sent
+            o, b = self.out, self.sent_before
+            o.pump()
+            self.tx += o.sent - b[0]
+            self.packets[0] += o.packets - b[1]
+            self.air[0] += o.air - b[2]
+            self.air[1] += (o.packets - b[1]) * ACK_AIR      # the server acknowledges each of ours
+            self.sent_before = [o.sent, o.packets, o.air]
 
     def travel(self, dest_hash, room=None, remember=True):
         """Leave this world and connect to another one."""
@@ -421,6 +454,8 @@ class Game:
     def handle(self, op, p):
         now = time.time()
         r = self.room
+        if op is not None:
+            self.net.stats["rx"][category(op, self.loading)] += len(p) + 2
         if r is not None and op in BUMPS and not self.loading:
             self.version = (self.version + 1) % 65536     # stays in step with the server's count
         if op is None:
@@ -534,6 +569,7 @@ class Game:
             dest = untile(p[2])
             if u and p[0] == self.me and dest in self.walks:
                 del self.walks[:self.walks.index(dest) + 1]      # the walk we already started
+                self.net.delay = now - self.walk_sent
             elif u:
                 u.pos, u.emote = untile(p[1]), 0
                 u.path, u.start = r.find_path(u.pos, dest), now
@@ -577,9 +613,9 @@ class Game:
 
     def toolbar(self):
         k = self.settings["keys"]
-        names = [("Rooms", "rooms"), ("Avatar", "avatar"), ("Friends", "friends"), ("Build", "build"), ("Chat", "chat")]
+        names = [("Rooms", "rooms"), ("Avatar", "avatar"), ("Friends", "friends"), ("Build", "build"), ("Chat", "chat"), ("Stats", "stats")]
         out = [(PANEL_OF[a], pygame.Rect(10 + i * 88, 27, 84, 20), f"{label} {str(k[a]).upper()}") for i, (label, a) in enumerate(names)]
-        return out + [("help", pygame.Rect(10 + 5 * 88, 27, 60, 20), "Help")]
+        return out + [("help", pygame.Rect(10 + 6 * 88, 27, 60, 20), "Help")]
 
     def open_panel(self, name):
         if name == "help":
@@ -668,6 +704,22 @@ class Game:
             send(C_DELETE)
         elif cmd == "undo":
             self.undo_last()
+        elif cmd == "stats":
+            if arg.lower() == "reset":
+                self.net.reset_stats()
+                self.say("Traffic counters reset.")
+            else:
+                self.open_panel("stats")
+        elif cmd == "batch":
+            try:
+                value = max(0.0, min(5.0, float(arg)))
+            except ValueError:
+                value = "auto"
+            self.set("batch", value)
+            Net.batch = None if value == "auto" else value
+            if self.net.out:
+                self.net.out.fixed = Net.batch
+            self.say(f"Batching window: {value if value == 'auto' else str(value) + ' s'}")
         elif cmd in ("rooms", "friends", "build", "help", "chat"):
             self.open_panel(cmd)
         elif cmd in ("avatar", "look"):
@@ -797,6 +849,10 @@ class Game:
                 keep = False
                 send(C_LOOK, self.net.look.to_bytes(3, "big"))
                 save_json(f"look_{self.net.name}.json", {"look": self.net.look})
+        elif self.panel == "stats":
+            keep = self.BUTTON.collidepoint(pos)
+            if keep:
+                self.net.reset_stats()
         elif isinstance(self.panel, tuple):
             keep = self.game_click(pos)
         if not keep:
@@ -865,7 +921,8 @@ class Game:
             self.running = False
         elif e.type == pygame.KEYDOWN:
             if e.mod & pygame.KMOD_CTRL:     # Ctrl+1..5 work where F-keys are taken by the system
-                ctrl = {pygame.K_1: "rooms", pygame.K_2: "look", pygame.K_3: "friends", pygame.K_4: "build", pygame.K_5: "chat"}
+                ctrl = {pygame.K_1: "rooms", pygame.K_2: "look", pygame.K_3: "friends", pygame.K_4: "build",
+                        pygame.K_5: "chat", pygame.K_6: "stats"}
                 if e.key in self.held:
                     return
                 self.held.add(e.key)
@@ -1374,6 +1431,69 @@ class Game:
         for g, rect in self.game_buttons():
             self.button(rect, GAMES[g][0], g == gtype, self.small)
 
+    def link_text(self):
+        """Signal bars (1-4) and a short description of the link."""
+        net = self.net
+        rssi, snr, q = net.signal()
+        rtt = net.link.rtt if net.link and net.link.rtt else None
+        parts = []
+        if rssi is not None:
+            parts.append(f"{rssi:.0f} dBm")
+        if snr is not None:
+            parts.append(f"SNR {snr:.0f} dB")
+        if rtt is not None:
+            parts.append(f"RTT {rtt * 1000:.0f} ms" if rtt < 1 else f"RTT {rtt:.1f} s")
+        if snr is not None:
+            bars = 1 + (snr > -10) + (snr > -3) + (snr > 5)
+        elif rtt is not None:
+            bars = 1 + (rtt < 4) + (rtt < 1.5) + (rtt < 0.4)
+        else:
+            bars = 0
+        return bars, "  ".join(parts)
+
+    def draw_stats(self, now):
+        s, net = self.screen, self.net
+        mins = max(0.1, (now - net.since) / 60)
+        self.frame_panel(f"Radio traffic - last {mins:.0f} min" if mins >= 1 else "Radio traffic - last minute", 440)
+        x, y = W // 2 - 190, 136
+        dim, lit = (170, 170, 190), (240, 240, 255)
+        for text, dx in (("what", 0), ("sent", 250), ("received", 320)):
+            s.blit(self.small.render(text, True, dim), (x + dx, y))
+        y += 18
+        for i, name in enumerate(CATEGORIES):
+            tx, rx = net.stats["tx"][i], net.stats["rx"][i]
+            if tx or rx:
+                s.blit(self.small.render(name, True, lit), (x, y))
+                s.blit(self.small.render(f"{tx} B", True, lit), (x + 250, y))
+                s.blit(self.small.render(f"{rx} B", True, lit), (x + 320, y))
+                y += 17
+        pygame.draw.line(s, (90, 80, 130), (x, y + 2), (x + 380, y + 2))
+        y += 7
+        air = net.air[0] + net.air[1]
+        rows = [("game data", f"{sum(net.stats['tx'])} B", f"{sum(net.stats['rx'])} B", lit),
+                ("packets", str(net.packets[0]), str(net.packets[1]), lit),
+                ("on the air (estimate)", f"{net.air[0]} B", f"{net.air[1]} B", (255, 230, 140))]
+        for name, a, b, colour in rows:
+            s.blit(self.small.render(name, True, colour), (x, y))
+            s.blit(self.small.render(a, True, colour), (x + 250, y))
+            s.blit(self.small.render(b, True, colour), (x + 320, y))
+            y += 17
+        y += 6
+        bars, link = self.link_text()
+        rssi, snr, q = net.signal()
+        window = net.out.window() if net.out else 0
+        notes = [f"Average on the air: {air / mins:.0f} B per minute.",
+                 "Every packet costs at least 83 B on the air, plus a 115 B reply",
+                 "acknowledging it, however little it carries. Fewer, fuller packets save airtime.",
+                 f"Batching window: {window:.2f} s ({self.settings['batch']}).   " +
+                 (f"Last action confirmed in {net.delay:.2f} s." if net.delay is not None else "Walk somewhere to time the link."),
+                 "Link: " + (link or "not connected") + (f"  quality {q:.0f}%" if q is not None else "") +
+                 ("" if rssi is not None or not link else "   (no signal readings: not a radio link)")]
+        for line in notes:
+            s.blit(self.small.render(line, True, dim), (x, y))
+            y += 16
+        self.button(self.BUTTON, "Reset counters")
+
     def draw_panel(self, now):
         s = self.screen
         if self.panel == "rooms":
@@ -1400,6 +1520,8 @@ class Game:
                 s.blit(self.small.render(text[:64], True, colour), (W // 2 - 160, 140 + i * 23))
             if not self.history:
                 s.blit(self.font.render("Nothing said yet.", True, (200, 200, 220)), (W // 2 - 190, 146))
+        elif self.panel == "stats":
+            self.draw_stats(now)
         elif self.panel == "build":
             self.frame_panel("Build menu - pick what right-click does", 462)
             for i, rect in self.tool_rows():
@@ -1584,8 +1706,12 @@ class Game:
             if self.panel:
                 self.draw_panel(now)
         # HUD
-        stat = self.small.render(f"{self.net.status}   TX {self.net.tx} B   RX {self.net.rx} B", True, (150, 150, 180))
+        bars, link = self.link_text()
+        stat = self.small.render(f"{self.net.status}   {link}   TX {self.net.tx} B   RX {self.net.rx} B", True, (150, 150, 180))
         win.blit(stat, (W - stat.get_width() - 10, 10))
+        for i in range(4):                   # signal bars: from the radio's SNR, else from round-trip time
+            colour = ((230, 90, 80), (240, 180, 70), (150, 220, 120), (120, 230, 160))[max(0, bars - 1)] if i < bars else (70, 66, 96)
+            pygame.draw.rect(win, colour, (W - stat.get_width() - 34 + i * 5, 19 - i * 3, 4, 3 + i * 3))
         lines = [(t, c) for t, c, born in self.log if now - born < 20]
         for i, (t, c) in enumerate(lines):
             win.blit(self.font.render(t, True, c), (10, H - 44 - (len(lines) - i) * 20))
@@ -1673,5 +1799,7 @@ if __name__ == "__main__":
             assert len(address) == 16
         except (ValueError, AssertionError):
             raise SystemExit("The world address should be the 32 hex characters the server prints.")
+    batch = load_json("settings.json", {}).get("batch", "auto")
+    Net.batch = batch if isinstance(batch, (int, float)) else None
     net = Net(name, load_look(name), address, a.config)
     Game(net).run()

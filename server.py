@@ -33,9 +33,10 @@ def server_fields(r, owner=None, owner_name=""):
 
 
 class User:
-    def __init__(self, uid, link):
+    def __init__(self, uid, link, window=None):
         self.id, self.link = uid, link
-        self.out = Outbox(link)
+        self.out = Outbox(link, window)
+        self.rx_packets = self.rx_air = 0
         self.name, self.look, self.ident = None, 0, None
         self.room = None
         self.pos = (1, 1)
@@ -66,7 +67,10 @@ class User:
 
 
 class World:
-    def __init__(self, name, configdir=None, datadir=None):
+    def __init__(self, name, configdir=None, datadir=None, batch=None):
+        self.batch = batch                       # batching window in seconds; None follows each link
+        self.air = [0, 0, 0, 0]                  # on-air estimate: bytes out, bytes in, packets out, packets in
+        self.last_report = time.time()
         self.dir = os.path.expanduser(datadir or "~/.hopspace")
         os.makedirs(self.dir, exist_ok=True)
         self.name = name
@@ -215,10 +219,19 @@ class World:
     # lock. They only queue work; the game loop in run() is the one thread that touches
     # game state and sends, so the two can never deadlock each other.
     def on_link(self, link):
-        user = User(0, link)
+        user = User(0, link, self.batch)
         user.out.channel.add_message_handler(lambda m: self.inbox.put(("msg", user, m.data)) or True)
         link.set_link_closed_callback(lambda l: self.inbox.put(("closed", user, None)))
         self.inbox.put(("link", user, None))
+
+    def tally(self, u):
+        """Fold one player's traffic into the world totals (and zero their counters)."""
+        o = u.out
+        self.air[0] += o.air + u.rx_packets * ACK_AIR      # our packets, plus our acks for theirs
+        self.air[1] += u.rx_air + o.packets * ACK_AIR
+        self.air[2] += o.packets
+        self.air[3] += u.rx_packets
+        o.air = o.packets = u.rx_air = u.rx_packets = 0
 
     def process(self, kind, user, data):
         if kind == "link":
@@ -228,6 +241,7 @@ class World:
             user.id = uid
             self.users[user.link] = user
         elif kind == "closed":
+            self.tally(user)
             if self.users.pop(user.link, None) and user.name:
                 RNS.log(f"{user.name} left")
                 self.leave_games(user)
@@ -235,6 +249,8 @@ class World:
                 if user.room in self.rooms:
                     self.update_quiet(self.rooms[user.room])
         elif user.link in self.users:
+            user.rx_packets += 1
+            user.rx_air += air_size(len(data))
             for op, p in unpack(data):
                 try:
                     self.handle(user, op, p)
@@ -749,6 +765,15 @@ class World:
             u.out.pump()             # keep queued messages flowing
         if self.dirty and now - self.last_save > 5:
             self.save()
+        if now - self.last_report > 600:         # every 10 minutes: how much air the world used
+            for u in self.users.values():
+                self.tally(u)
+            if self.air[2] or self.air[3]:
+                mins = (now - self.last_report) / 60
+                RNS.log(f"traffic, last {mins:.0f} min: {len(self.users)} online, about {self.air[0]} B sent and "
+                        f"{self.air[1]} B received on the air ({self.air[2]} + {self.air[3]} packets, "
+                        f"{(self.air[0] + self.air[1]) / mins:.0f} B/min)")
+            self.air, self.last_report = [0, 0, 0, 0], now
 
     def run(self, announce_every):
         print(f"\n  {self.name} is open.\n  World address: {RNS.hexrep(self.dest.hash, delimit=False)}\n", flush=True)
@@ -778,9 +803,11 @@ if __name__ == "__main__":
     ap.add_argument("--config", default=None, help="Reticulum config directory")
     ap.add_argument("--data", default=None, help="where to keep this world's files (default ~/.hopspace)")
     ap.add_argument("--announce", type=int, default=300, help="seconds between announces")
+    ap.add_argument("--batch", type=float, default=None,
+                    help="seconds to hold small messages so they share a packet (default: follows each link, 0.15-1)")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # save on shutdown
     try:
-        World(a.name, a.config, a.data).run(a.announce)
+        World(a.name, a.config, a.data, a.batch).run(a.announce)
     except KeyboardInterrupt:
         pass
