@@ -6,6 +6,7 @@
 
 Rooms, Avatar, Friends, Build and Chat have buttons at the top of the window; F1-F5 and
 Ctrl+1-5 open the same panels.  The Help button (or /help) lists every command.
+Picking something from Build puts you in build mode; Esc or "Exit build" leaves it.
 """
 import argparse, array, json, math, os, queue, random, threading, time, warnings, zlib
 import pygame
@@ -19,7 +20,8 @@ HOME = os.path.expanduser("~/.hopspace")
 TOOLS = [FURNI[i][0] for i in sorted(FURNI)] + ["wall", "door", "world door", "paint", "rotate"]
 T_WALL, T_DOOR, T_PORTAL, T_PAINT, T_ROTATE = range(len(FURNI), len(FURNI) + 5)
 SURFACE_H = {1: 20, 10: 22, 12: 26, 23: 20}     # how high a stacked item sits on each surface
-GLOW = {3: 44, 15: 18, 9: 14, 20: 18, 14: 30, 24: 12, 31: 0, 19: 8}   # lit items: glow height
+GLOW = {3: 44, 15: 18, 9: 14, 20: 18, 14: 30, 24: 12, 31: 0, 19: 8,
+        41: 32, 42: 30, 45: 62, 46: 10, 47: 30}                        # lit items: glow height
 
 SKIN = [(255, 219, 172), (241, 194, 125), (224, 172, 105), (198, 134, 66), (141, 85, 36), (255, 205, 180), (120, 72, 40), (233, 185, 149)]
 HAIR = [(40, 30, 20), (120, 70, 20), (230, 200, 90), (190, 60, 40), (90, 90, 100), (255, 90, 200), (60, 200, 220), (240, 240, 240)]
@@ -52,7 +54,8 @@ HELP = [
     "/wave /dance /jump    /w <name> <msg> whispers    /friend <name>  /unfriend <name>",
     "Build: /create <name> [w h]   /template <kind> <name>  (/templates lists kinds)   /delete",
     "  /floor  /walls  /door <room>  /portal <address> [room]   Ctrl+Z or /undo takes back a step",
-    "Right click uses the chosen tool (Tab, wheel or Build). Small items stack on tables.",
+    "Build mode: pick a tool (Build, Tab). Right click places. Rotate button or Ctrl+R turns the",
+    "  next item; Shift+right-click turns one already placed. Esc leaves build mode.",
     "Owner: /kick /ban /unban /allow /disallow <name>   /lock  /unlock  /limit <n>  /quiet on|off|auto",
     "Just for you: /sound on|off   /light auto|day|dusk|night   /zoom   /mute <name>  /unmute <name>   F11",
 ]
@@ -171,7 +174,7 @@ class Net:
             self.dest_hash = destination_hash
 
     def cache_file(self):
-        return f"rooms_{self.name}_{self.dest_hash.hex()}.json"
+        return f"rooms2_{self.name}_{self.dest_hash.hex()}.json"
 
     def save_cache(self):
         if self.dest_hash:
@@ -347,7 +350,10 @@ class Game:
         self.history = []       # (time, text, colour)   everything, for the chat panel
         self.scroll = 0
         self.text = ""
-        self.sel = 0
+        self.sel = None         # the build tool in hand; None = not building
+        self.last_tool = 0
+        self.rot = 0            # which way the next item will face
+        self.hinted = False
         self.paint = 1
         self.last_walk = 0
         self.walks = []         # destinations we started walking to before the server confirmed
@@ -711,7 +717,7 @@ class Game:
         return [(f, pygame.Rect(W // 2 - 190, 138 + i * 26, 380, 24)) for i, f in enumerate(order[:16])]
 
     def tool_rows(self):
-        return [(i, pygame.Rect(W // 2 - 200 + (i % 4) * 101, 136 + (i // 4) * 30, 97, 26)) for i in range(len(TOOLS))]
+        return [(i, pygame.Rect(W // 2 - 200 + (i % 4) * 101, 134 + (i // 4) * 27, 97, 24)) for i in range(len(TOOLS))]
 
     def look_rows(self):
         return [(part, pygame.Rect(W // 2 - 10, 146 + i * 44, 30, 30), pygame.Rect(W // 2 + 150, 146 + i * 44, 30, 30))
@@ -778,7 +784,7 @@ class Game:
         elif self.panel == "build":
             for i, rect in self.tool_rows():
                 if rect.collidepoint(pos):
-                    self.sel = i
+                    self.sel = self.last_tool = i
         elif self.panel == "look":
             keep = True
             for (label, shift, bits, _), left, right in self.look_rows():
@@ -811,9 +817,24 @@ class Game:
         self.walks.append(t)
         self.net.send(C_WALK, bytes([tile(*t)]))
 
-    def right_click(self, t):
+    def build_bar(self):
+        """Buttons shown while a build tool is in hand."""
+        return [("rotate", pygame.Rect(W - 250, 27, 116, 20), "Rotate  Ctrl+R"),
+                ("exit", pygame.Rect(W - 128, 27, 118, 20), "Exit build  Esc")]
+
+    def bar_click(self, what):
+        if what == "rotate":
+            self.rot = (self.rot + 1) % 4
+        else:
+            self.sel = None
+
+    def right_click(self, t, shift=False):
         r, tb, items = self.room, bytes([tile(*t)]), self.room.furni.get(t)
-        if self.sel == T_ROTATE:
+        if self.sel is None:
+            if not self.hinted:
+                self.hinted = True
+                self.say("You're not in build mode. Press the Build button to pick something to place.")
+        elif self.sel == T_ROTATE or (shift and items):        # turn what is already there
             self.build(C_ROTATE, tb, "rotate", [(C_ROTATE, tb)] * 3)
         elif self.sel == T_WALL:
             self.build(C_WALL, tb, "wall", [(C_WALL, tb)])
@@ -834,7 +855,7 @@ class Game:
         elif items and not r.can_stack(t, self.sel):
             self.build(C_PICKUP, tb, f"pick up {FURNI[itype(items[-1])][0]}", [(C_PLACE, bytes([items[-1], tile(*t)]))])
         else:
-            b = item(self.sel)
+            b = item(self.sel, self.rot)
             self.build(C_PLACE, bytes([b, tile(*t)]), f"place {FURNI[self.sel][0]}", [(C_PICKUP, tb)],
                        lambda: bool(r.furni.get(t)) and r.furni[t][-1] == b)
 
@@ -852,6 +873,8 @@ class Game:
                     self.open_panel(ctrl[e.key])
                 elif e.key == pygame.K_z:
                     self.undo_last()
+                elif e.key == pygame.K_r:
+                    self.rot = (self.rot + 1) % 4
                 elif e.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
                     self.set_zoom(min(3, self.settings["zoom"] + 0.5))
                 elif e.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
@@ -867,8 +890,9 @@ class Game:
                     send(C_CHAT, line.encode()[:MAX_CHAT])
             elif e.key == pygame.K_BACKSPACE:
                 self.text = self.text[:-1]
-            elif e.key == pygame.K_TAB:
-                self.sel = (self.sel + 1) % len(TOOLS)
+            elif e.key == pygame.K_TAB:      # into build mode, or on to the next tool
+                self.sel = self.last_tool if self.sel is None else (self.sel + 1) % len(TOOLS)
+                self.last_tool = self.sel
             elif e.key in self.keymap or e.key == pygame.K_F11:
                 if e.key not in self.held:   # key repeat must not flip the panel open and shut
                     self.held.add(e.key)
@@ -876,8 +900,13 @@ class Game:
                         pygame.display.toggle_fullscreen()
                     else:
                         self.open_panel(self.keymap[e.key])
-            elif e.key == pygame.K_ESCAPE:
-                self.text, self.panel = "", None
+            elif e.key == pygame.K_ESCAPE:   # closes a panel first, then leaves build mode
+                if self.panel:
+                    self.panel = None
+                elif self.text:
+                    self.text = ""
+                else:
+                    self.sel = None
             elif e.unicode and e.unicode.isprintable() and len(self.text.encode()) < MAX_CHAT:
                 self.text += e.unicode
         elif e.type == pygame.KEYUP:
@@ -887,8 +916,8 @@ class Game:
                 self.scroll = max(0, min(max(0, len(self.history) - 18), self.scroll + e.y * 3))
             elif pygame.key.get_mods() & pygame.KMOD_CTRL:
                 self.set_zoom(max(1, min(3, self.settings["zoom"] + 0.5 * e.y)))
-            elif not self.panel:
-                self.sel = (self.sel - e.y) % len(TOOLS)
+            elif not self.panel and self.sel is not None:
+                self.sel = self.last_tool = (self.sel - e.y) % len(TOOLS)
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button > 3:
             pass                             # wheel "buttons": handled as MOUSEWHEEL above
         elif e.type == pygame.MOUSEBUTTONDOWN and self.room and e.button == 1 and \
@@ -896,6 +925,11 @@ class Game:
             for panel, rect, _ in self.toolbar():
                 if rect.collidepoint(e.pos):
                     self.open_panel(panel)
+        elif e.type == pygame.MOUSEBUTTONDOWN and self.room and e.button == 1 and self.sel is not None and \
+                not self.panel and any(rect.collidepoint(e.pos) for _, rect, _ in self.build_bar()):
+            for what, rect, _ in self.build_bar():
+                if rect.collidepoint(e.pos):
+                    self.bar_click(what)
         elif e.type == pygame.MOUSEBUTTONDOWN and self.panel:
             if e.button == 1:
                 self.panel_click(e.pos)
@@ -920,7 +954,7 @@ class Game:
             elif e.button == 2:
                 self.build(C_ROTATE, bytes([tile(*t)]), "rotate", [(C_ROTATE, bytes([tile(*t)]))] * 3)
             elif e.button == 3:
-                self.right_click(t)
+                self.right_click(t, bool(pygame.key.get_mods() & pygame.KMOD_SHIFT))
 
     # --- drawing primitives (all in screen space) -----------------------
     def diamond(self, sx, sy, color, inset=0, border=None):
@@ -1049,7 +1083,8 @@ class Game:
         elif t == 6:    # jukebox
             self.box(sx, sy, 44, (200, 60, 120), 7)
             on = self.room is not None and self.room.track
-            self.decal(sx, sy, 7, 1, 0.15, 0.85, 12, 34, HAIR[int(now * 6) % 8] if on else (90, 40, 70))
+            if rot < 2:
+                self.decal(sx, sy, 7, rot, 0.15, 0.85, 12, 34, HAIR[int(now * 6) % 8] if on else (90, 40, 70))
             if on:
                 n = self.small.render("~", True, (255, 240, 160))
                 s.blit(n, (sx + 10 + int(now * 20) % 12, sy - 62 - int(now * 20) % 12))
@@ -1082,6 +1117,95 @@ class Game:
             pygame.draw.circle(s, (185, 130, 85), (sx, sy - 17), 6)
             for dx in (-5, 5):
                 pygame.draw.circle(s, (170, 115, 70), (sx + dx, sy - 22), 3)
+        elif t == 32:   # wardrobe
+            self.box(sx, sy, 54, (135, 95, 60), 4)
+            if rot < 2:
+                self.decal(sx, sy, 4, rot, 0.48, 0.52, 4, 50, (90, 60, 35))
+                self.decal(sx, sy, 4, rot, 0.38, 0.44, 24, 30, (230, 200, 120))
+                self.decal(sx, sy, 4, rot, 0.56, 0.62, 24, 30, (230, 200, 120))
+        elif t == 33:   # sink
+            self.box(sx, sy, 24, (235, 238, 242), 4)
+            self.diamond(sx, sy - 24, (150, 190, 215), 10)
+            pygame.draw.line(s, (150, 155, 165), (sx, sy - 30), (sx, sy - 40), 2)
+            pygame.draw.line(s, (150, 155, 165), (sx, sy - 40), (sx + 6, sy - 37), 2)
+        elif t == 34:   # stove
+            self.box(sx, sy, 24, (175, 178, 186), 4)
+            for dx in (-9, 9):
+                pygame.draw.ellipse(s, (40, 40, 46), (sx + dx - 6, sy - 28, 12, 6))
+            if rot < 2:
+                self.decal(sx, sy, 4, rot, 0.2, 0.8, 5, 16, (50, 40, 40))
+        elif t == 35:   # bathtub
+            self.box(sx, sy, 12, (240, 242, 246), 2)
+            self.diamond(sx, sy - 12, (150, 205, 235), 7)
+        elif t == 36:   # toilet
+            self.seat(sx, sy, rot, 10, 9, 22, (238, 240, 244))
+        elif t == 37:   # mirror
+            self.side(sx, sy, rot, 3, 2, 48, (170, 130, 70))
+            self.side(sx, sy, rot, 6, 6, 44, (190, 225, 240))
+        elif t == 38:   # easel
+            for dx in (-9, 9, 0):
+                pygame.draw.line(s, (150, 110, 70), (sx, sy - 44), (sx + dx, sy + (2 if dx else -6)), 2)
+            pygame.draw.rect(s, (245, 245, 240), (sx - 11, sy - 40, 22, 22))
+            for i, (dx, dy) in enumerate(((-5, -34), (3, -30), (-2, -24), (6, -36))):
+                pygame.draw.circle(s, CLOTH[(i * 5 + 1) % 16], (sx + dx, sy + dy), 3)
+        elif t == 39:   # drum kit
+            pygame.draw.ellipse(s, (200, 60, 60), (sx - 12, sy - 18, 24, 20))
+            pygame.draw.ellipse(s, (240, 240, 235), (sx - 9, sy - 15, 18, 14))
+            for dx in (-15, 15):
+                pygame.draw.ellipse(s, (60, 110, 200), (sx + dx - 6, sy - 24, 12, 8))
+            pygame.draw.line(s, (120, 120, 130), (sx + 14, sy - 6), (sx + 14, sy - 36), 1)
+            pygame.draw.ellipse(s, (230, 200, 90), (sx + 6, sy - 39, 16, 5))
+        elif t == 40:   # speaker
+            self.box(sx, sy, 40, (40, 40, 48), 9)
+            if rot < 2:
+                self.decal(sx, sy, 9, rot, 0.2, 0.8, 6, 20, (90, 90, 100))
+                self.decal(sx, sy, 9, rot, 0.3, 0.7, 25, 34, (90, 90, 100))
+        elif t == 41:   # neon sign
+            self.side(sx, sy, rot, 2, 18, 46, (30, 26, 44))
+            for k in range(3):
+                self.side(sx, sy, rot, 6 + k, 23 + k * 7, 27 + k * 7, HAIR[(int(now * 2) + k * 2) % 8])
+        elif t == 42:   # vending machine
+            self.box(sx, sy, 50, (200, 60, 60), 6)
+            if rot < 2:
+                self.decal(sx, sy, 6, rot, 0.1, 0.7, 14, 44, (190, 230, 240))
+                for row in range(3):
+                    for k in range(3):
+                        self.decal(sx, sy, 6, rot, 0.16 + k * 0.18, 0.26 + k * 0.18, 18 + row * 9, 23 + row * 9, CLOTH[(row * 3 + k * 5) % 16])
+        elif t == 43:   # pool table
+            self.box(sx, sy, 16, (120, 80, 50), 1)
+            self.diamond(sx, sy - 16, (40, 140, 90), 4)
+            for i, (dx, dy) in enumerate(((-8, -17), (4, -14), (10, -18), (-2, -20))):
+                pygame.draw.circle(s, CLOTH[(i * 4 + 3) % 16], (sx + dx, sy + dy), 2)
+        elif t == 44:   # bush
+            for dx, dy, r in ((-9, -8, 10), (9, -8, 10), (0, -15, 12)):
+                pygame.draw.circle(s, (50, 135 + dy, 65), (sx + dx, sy + dy), r)
+        elif t == 45:   # street lamp
+            pygame.draw.ellipse(s, (60, 60, 70), (sx - 8, sy - 4, 16, 8))
+            pygame.draw.line(s, (70, 70, 82), (sx, sy), (sx, sy - 60), 4)
+            pygame.draw.rect(s, (70, 70, 82), (sx - 7, sy - 70, 14, 4))
+            pygame.draw.circle(s, (255, 240, 170), (sx, sy - 62), 7)
+        elif t == 46:   # campfire
+            pygame.draw.line(s, (110, 75, 45), (sx - 12, sy - 2), (sx + 12, sy + 4), 4)
+            pygame.draw.line(s, (110, 75, 45), (sx - 12, sy + 4), (sx + 12, sy - 2), 4)
+            f = int(now * 10) % 4
+            pygame.draw.polygon(s, (250, 140, 40), [(sx - 8, sy), (sx - 2, sy - 20 - f), (sx + 8, sy)])
+            pygame.draw.polygon(s, (255, 225, 110), [(sx - 4, sy), (sx + 1, sy - 11 - f), (sx + 5, sy)])
+        elif t == 47:   # christmas tree
+            self.box(sx, sy, 8, (110, 75, 45), 13)
+            for k, (w, y) in enumerate(((20, -8), (16, -24), (11, -40))):
+                pygame.draw.polygon(s, (30, 120 + k * 12, 60), [(sx - w, sy + y), (sx, sy + y - 24), (sx + w, sy + y)])
+            for i, (dx, dy) in enumerate(((-9, -12), (6, -16), (-4, -28), (7, -30), (0, -44), (-12, -10), (11, -11))):
+                if (int(now * 2) + i) % 3:
+                    pygame.draw.circle(s, CLOTH[(i * 3) % 16], (sx + dx, sy + dy), 2)
+            pygame.draw.circle(s, (255, 230, 100), (sx, sy - 64), 4)
+        elif t == 48:   # gift
+            self.box(sx, sy, 10, (210, 50, 70), 11)
+            self.decal(sx, sy, 11, 0, 0.4, 0.6, 0, 10, (250, 220, 90))
+            self.decal(sx, sy, 11, 1, 0.4, 0.6, 0, 10, (250, 220, 90))
+        elif t == 49:   # globe
+            self.box(sx, sy, 4, (120, 90, 60), 12)
+            pygame.draw.circle(s, (70, 130, 210), (sx, sy - 14), 8)
+            pygame.draw.circle(s, (80, 170, 100), (sx - 2, sy - 16), 4)
         elif t == 2:    # plant
             self.box(sx, sy, 12, (180, 90, 60), 10)
             for dx, dy, r in ((0, -30, 13), (-9, -22, 9), (9, -22, 9)):
@@ -1277,10 +1401,10 @@ class Game:
             if not self.history:
                 s.blit(self.font.render("Nothing said yet.", True, (200, 200, 220)), (W // 2 - 190, 146))
         elif self.panel == "build":
-            self.frame_panel("Build menu - pick what right-click does", 390)
+            self.frame_panel("Build menu - pick what right-click does", 462)
             for i, rect in self.tool_rows():
                 self.button(rect, TOOLS[i], i == self.sel, self.small)
-            s.blit(self.small.render("Ctrl+Z undoes your last step.  /template <kind> <name> makes a ready-made room.", True, (170, 170, 190)), (W // 2 - 200, 452))
+            s.blit(self.small.render("Ctrl+R turns the next item.  Ctrl+Z undoes a step.  Esc leaves build mode.", True, (170, 170, 190)), (W // 2 - 200, 528))
         elif self.panel == "look":
             self.frame_panel("Your avatar", 430)
             look = self.net.look
@@ -1317,9 +1441,11 @@ class Game:
         g = self.ghost
         g.fill((0, 0, 0, 0))
         real, self.screen = self.screen, g
+        if self.sel is None:
+            return
         if self.sel < len(FURNI) and hover not in r.walls and (not items or r.can_stack(hover, self.sel)):
             lift = SURFACE_H.get(itype(items[0]), 0) if items else 0
-            self.draw_item(80, 140 - lift, item(self.sel), now)
+            self.draw_item(80, 140 - lift, item(self.sel, self.rot), now)
         elif self.sel == T_WALL and not items and hover not in r.walls:
             self.box(80, 140, 60, shade(WALLS[(r.style >> 3) & 7], 1.25), 0)
         elif self.sel == T_PAINT and hover not in r.walls and self.paint:
@@ -1466,10 +1592,17 @@ class Game:
         pygame.draw.rect(win, (40, 32, 64), (0, H - 36, W, 36))
         cursor = "_" if int(now * 2) % 2 else " "
         win.blit(self.font.render("> " + self.text + cursor, True, (240, 240, 255)), (10, H - 26))
-        tool = TOOLS[self.sel]
-        if self.sel == T_DOOR and self.door_to in self.roomlist:
-            tool += " to " + self.roomlist[self.door_to][0]
-        tip = self.small.render(f"right-click: [{tool}]  (Tab / wheel / Build)", True, (150, 220, 200))
+        if self.sel is None:
+            tip = self.small.render("Build button (or Tab) to decorate", True, (130, 130, 160))
+        else:
+            tool = TOOLS[self.sel]
+            if self.sel == T_DOOR and self.door_to in self.roomlist:
+                tool += " to " + self.roomlist[self.door_to][0]
+            facing = f", facing {'NW NE SE SW'.split()[self.rot]}" if self.sel < len(FURNI) else ""
+            tip = self.small.render(f"BUILD MODE: right-click places [{tool}]{facing}   Shift+right-click turns   Esc exits", True, (150, 220, 200))
+            if r is not None and not self.panel:
+                for what, rect, label in self.build_bar():
+                    self.button(rect, label, False, self.small)
         win.blit(tip, (W - tip.get_width() - 10, H - 24))
         if self.sel == T_PAINT and r is not None and not self.panel:
             for c, rect in self.swatches():

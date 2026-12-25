@@ -102,6 +102,8 @@ class World:
             server_fields(r, d["owner"], d.get("owner_name", ""))
             r.portals = {(x, y): (bytes.fromhex(a), n) for x, y, a, n in d.get("portals", [])}
             r.furni = {(x, y): items for x, y, items in d.get("furni", [])}
+            if data.get("format", 1) < 2:        # older saves kept the direction in different bits
+                r.furni = {k: [item(b & 31, (b >> 5) & 3) for b in v] for k, v in r.furni.items()}
             r.paint = {(x, y): c for x, y, c in d.get("paint", [])}
             r.style, r.track = d.get("style", 0), d.get("track", 0)
             r.builders, r.banned = d.get("builders", {}), d.get("banned", {})
@@ -131,7 +133,7 @@ class World:
                  for r in self.rooms.values() if r.owner]
         tmp = self.state_file + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(dict(rooms=rooms, friends=self.friends, names=self.names), f)
+            json.dump(dict(format=2, rooms=rooms, friends=self.friends, names=self.names), f)
         os.replace(tmp, self.state_file)
         self.dirty, self.last_save = False, time.time()
 
@@ -381,13 +383,13 @@ class World:
                 if items:
                     if not room.can_stack(pos, ftype):
                         return
-                    items.append(p[0] & 127)
+                    items.append(p[0])
                 else:
                     standing = any(x.room == room.id and x.current(now) == pos for x in self.users.values())
                     if standing and FURNI[ftype][1]:
                         return
-                    room.furni[pos] = [p[0] & 127]
-                out = frame(S_FURNI, bytes([p[0] & 127, t]))
+                    room.furni[pos] = [p[0]]
+                out = frame(S_FURNI, bytes([p[0], t]))
             elif op == C_PICKUP:
                 if not items:
                     return

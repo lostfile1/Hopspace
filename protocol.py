@@ -90,6 +90,24 @@ FURNI = {
     29: ("radio", True, False, False, True),
     30: ("teddy", True, False, False, True),
     31: ("disco tile", False, False, False, False),
+    32: ("wardrobe", True, False, False, False),
+    33: ("sink", True, False, False, False),
+    34: ("stove", True, False, False, False),
+    35: ("bathtub", False, True, False, False),
+    36: ("toilet", False, True, False, False),
+    37: ("mirror", True, False, False, False),
+    38: ("easel", True, False, False, False),
+    39: ("drum kit", True, False, False, False),
+    40: ("speaker", True, False, False, False),
+    41: ("neon sign", True, False, False, False),
+    42: ("vending machine", True, False, False, False),
+    43: ("pool table", True, False, False, False),
+    44: ("bush", True, False, False, False),
+    45: ("street lamp", True, False, False, False),
+    46: ("campfire", True, False, False, False),
+    47: ("christmas tree", True, False, False, False),
+    48: ("gift", True, False, False, True),
+    49: ("globe", True, False, False, True),
 }
 FLAT = (4, 31)          # drawn as part of the floor
 
@@ -143,15 +161,15 @@ F_JUKEBOX, F_GAME = 6, 13
 
 
 def item(ftype, rot=0):
-    return (ftype & 31) | ((rot & 3) << 5)
+    return (ftype & 63) | ((rot & 3) << 6)       # one byte: 64 kinds, 4 directions
 
 
 def itype(b):
-    return b & 31
+    return b & 63
 
 
 def irot(b):
-    return (b >> 5) & 3
+    return (b >> 6) & 3
 
 
 def tile(x, y):

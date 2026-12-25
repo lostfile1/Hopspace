@@ -71,10 +71,12 @@ seats; everyone else in the room can watch.
 |---|---|
 | `/create <name> [w h]` | make an empty room (4-14 tiles a side, up to 3 per person) |
 | `/template <kind> <name>` | make a furnished room: cafe, lounge, arcade, garden or bedroom |
-| Tab, mouse wheel or the Build menu | choose an item or tool (32 kinds of furniture) |
+| Build button, or Tab | enter build mode and choose an item or tool (50 kinds of furniture) |
 | Right click | place the chosen item, or pick up what is there |
+| Rotate button or Ctrl+R | turn the item you are about to place (the preview turns with it) |
+| Shift+right click, or middle click | turn an item that is already placed |
+| Esc, or the Exit build button | leave build mode |
 | Ctrl+Z or `/undo` | take back your last building step |
-| "rotate" tool, or middle click | turn an item (rugs change pattern) |
 | "wall" tool | add or remove a wall on a tile |
 | "paint" tool | colour single floor tiles; click a swatch to pick one of 16 colours |
 | `/floor`, `/walls` | cycle the whole room's floor / wall colour |
@@ -83,10 +85,16 @@ seats; everyone else in the room can watch.
 | "door" tool on a door | remove it (a room keeps at least one) |
 | `/delete` | delete the room you are standing in |
 
-A see-through preview shows what a right click will do before you click. Small
-things (lamp, plant, tv, computer, candle, flowers, fish tank, radio, teddy)
-stack on tables, desks, counters and crates. Every new room gets a door in the
-Commons. `/address` shows this world's address so others can link to it.
+You start outside build mode, where right click does nothing, so you can't
+move furniture by accident. While building, a see-through preview shows what
+a right click will do. Chairs, sofas, beds and benches face four ways;
+screens, shelves, mirrors and signs show their front in two of the four.
+Small things (lamp, plant, tv, computer, candle, flowers, fish tank, radio,
+teddy, gift, globe) stack on tables, desks, counters and crates. Every new
+room gets a door in the Commons. `/address` shows this world's address so
+others can link to it.
+
+![Every kind of furniture](screenshots/furniture.png)
 
 ## Running your room
 
@@ -128,7 +136,7 @@ its state in `~/.hopspace/world.json` (or the folder given with `--data`).
 - Walking is one 5-byte message (who, from tile, to tile). Every client runs
   the same pathfinder, so nobody streams positions. Your own avatar moves the
   moment you click, without waiting for the radio.
-- Placing, rotating or painting is 4 bytes; an emote or a look change 3-5;
+- Placing, rotating or painting is 4 bytes (an item's kind and direction share one byte); an emote or a look change 3-5;
   a game move 4-5 up and 12-27 down.
 - Common chat lines ("hello", "brb", "lol", "thanks" and about 30 more) are
   sent as a single byte.
