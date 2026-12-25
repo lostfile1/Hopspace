@@ -6,12 +6,12 @@
 
 Prints the world address (destination hash) that clients connect to.
 """
-import argparse, json, os, queue, signal, sys, time, traceback
+import argparse, json, os, queue, random, signal, sys, time, traceback
 import RNS
+import games
 from protocol import *
 
-WINS = ((0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6))
-OWNER_CMDS = ("kick", "ban", "unban", "lock", "unlock", "limit", "allow", "disallow")
+OWNER_CMDS = ("kick", "ban", "unban", "lock", "unlock", "limit", "allow", "disallow", "quiet")
 
 
 def commons():
@@ -27,6 +27,8 @@ def server_fields(r, owner=None, owner_name=""):
     r.locked, r.limit = False, 0
     r.games = {}                         # tile -> tic-tac-toe state
     r.commons_door = None                # where this room's door sits in the Commons
+    r.template, r.pristine = 0, False    # made from a template and not changed since
+    r.quiet, r.was_quiet = "auto", False # slow movement updates: auto / on / off
     return r
 
 
@@ -40,6 +42,8 @@ class User:
         self.path, self.walk_start = None, 0.0
         self.emote = 0
         self.timers = {}
+        self.cache = {}              # room id -> version this player's client has saved
+        self.relay_due, self.last_relay = False, 0.0   # held-back movement update (quiet rooms)
 
     def ready(self, key, gap, now, burst=1):
         """Rate limit: one action per `gap` seconds on average, with room for a burst.
@@ -57,8 +61,8 @@ class User:
         return self.pos if i < 1 else self.path[min(i, len(self.path)) - 1]
 
     def join_bytes(self, now):
-        return bytes([self.id, tile(*self.current(now)), self.look >> 8, self.look & 255,
-                      self.emote]) + self.name.encode()
+        return bytes([self.id, tile(*self.current(now)), (self.look >> 8) & 255, self.look & 255,
+                      self.emote | (((self.look >> 16) & 63) << 2)]) + self.name.encode()
 
 
 class World:
@@ -103,6 +107,8 @@ class World:
             r.builders, r.banned = d.get("builders", {}), d.get("banned", {})
             r.locked, r.limit = d.get("locked", False), d.get("limit", 0)
             r.commons_door = tuple(d["commons_door"]) if d.get("commons_door") else None
+            r.version = d.get("version", r.version)
+            r.template, r.pristine, r.quiet = d.get("template", 0), d.get("pristine", False), d.get("quiet", "auto")
             self.rooms[r.id] = r
         for r in self.rooms.values():
             r.doors = {k: t for k, t in r.doors.items() if t in self.rooms}
@@ -116,6 +122,7 @@ class World:
         rooms = [dict(id=r.id, w=r.w, h=r.h, name=r.name, owner=r.owner, owner_name=r.owner_name,
                       style=r.style, track=r.track, locked=r.locked, limit=r.limit,
                       commons_door=list(r.commons_door) if r.commons_door else None,
+                      version=r.version, template=r.template, pristine=r.pristine, quiet=r.quiet,
                       builders=r.builders, banned=r.banned, walls=sorted(r.walls),
                       doors=[[x, y, t] for (x, y), t in r.doors.items()],
                       portals=[[x, y, a.hex(), n] for (x, y), (a, n) in r.portals.items()],
@@ -223,6 +230,8 @@ class World:
                 RNS.log(f"{user.name} left")
                 self.leave_games(user)
                 self.broadcast(user.room, [frame(S_LEAVE, bytes([user.id]))])
+                if user.room in self.rooms:
+                    self.update_quiet(self.rooms[user.room])
         elif user.link in self.users:
             for op, p in unpack(data):
                 try:
@@ -258,14 +267,14 @@ class World:
     def handle(self, u, op, p):
         now = time.time()
         if op == C_HELLO:
-            if u.name or len(p) < 130:
+            if u.name or len(p) < 131:
                 return
-            u.look = (p[0] << 8) | p[1]
+            u.look = (p[0] << 16) | (p[1] << 8) | p[2]
             ident = RNS.Identity(create_keys=False)
-            ident.load_public_key(bytes(p[2:66]))
-            if ident.validate(bytes(p[66:130]), u.link.link_id):   # they hold the private key
+            ident.load_public_key(bytes(p[3:67]))
+            if ident.validate(bytes(p[67:131]), u.link.link_id):   # they hold the private key
                 u.ident = ident.hash.hex()
-            name = clean_text(p[130:], MAX_NAME).replace(" ", "_") or f"guest{u.id}"
+            name = clean_text(p[131:], MAX_NAME).replace(" ", "_") or f"guest{u.id}"
             taken = {x.name.lower() for x in self.users.values() if x.name}
             base, n = name, 2
             while name.lower() in taken:
@@ -273,9 +282,9 @@ class World:
                 n += 1
             u.name = name
             RNS.log(f"{name} arrived")
-            self.send(u, [frame(S_WELCOME, bytes([u.id]) + self.name.encode()[:24])])
+            self.send(u, [frame(S_WELCOME, bytes([u.id]) + self.name.encode()[:24])] + self.roomlist_frames(u))
             self.enter_room(u, 0)
-            self.notice(u, "F1 lists rooms to visit.  /create <name> makes your own.  /help for more.")
+            self.notice(u, "Doors lead to player rooms.  /create <name> makes your own.  Help button for more.")
             if u.ident:
                 self.names[u.ident] = name
                 self.dirty = True
@@ -283,6 +292,10 @@ class World:
                     if x.ident and x is not u and u.ident in self.friends.get(x.ident, {}) \
                             and x.ident in self.friends.get(u.ident, {}):
                         self.notice(x, f"Your friend {name} is online.")
+            return
+        if op == C_CACHE:                # which rooms this client has saved, and at what version
+            for i in range(0, min(len(p), 240) - 2, 3):
+                u.cache[p[i]] = (p[i + 1] << 8) | p[i + 2]
             return
         if not u.name:
             return
@@ -296,14 +309,25 @@ class World:
             if not path:
                 return
             u.pos, u.path, u.walk_start, u.emote = cur, path, now, 0
-            self.broadcast(u.room, [frame(S_WALK, bytes([u.id, tile(*cur), p[0]]))])
+            walk = frame(S_WALK, bytes([u.id, tile(*cur), p[0]]))
+            if self.is_quiet(room) and now - u.last_relay < QUIET_GAP:
+                self.send(u, [walk])     # busy room: the others get one catch-up update later
+                u.relay_due = True
+            else:
+                u.relay_due, u.last_relay = False, now
+                self.broadcast(u.room, [walk])
         elif op == C_CHAT:
+            if len(p) == 1 and 0 < p[0] <= len(PHRASES):      # a stock phrase, sent as one byte
+                if u.ready("chat", 1.0, now, 4):
+                    self.broadcast(u.room, [frame(S_CHAT, bytes([u.id, p[0]]))])
+                return
             text = clean_text(p, MAX_CHAT)
             if text and u.ready("chat", 1.0, now, 4):
                 self.broadcast(u.room, [frame(S_CHAT, bytes([u.id]) + text.encode())])
         elif op == C_GOTO:
             if p[0] == u.room:           # re-sync: resend the room
-                if u.ready("sync", 5, now):
+                if u.ready("sync", 5, now, 2):
+                    u.cache.pop(room.id, None)       # always the full room
                     self.send(u, self.snapshot(room, now, u))
             elif p[0] in self.rooms:
                 self.enter_room(u, p[0])
@@ -315,8 +339,8 @@ class World:
                 self.send(u, self.friends_frames(u))
         elif op == C_LOOK:
             if u.ready("look", 2, now):
-                u.look = (p[0] << 8) | p[1]
-                self.broadcast(u.room, [frame(S_LOOK, bytes([u.id, p[0], p[1]]))])
+                u.look = (p[0] << 16) | (p[1] << 8) | p[2]
+                self.broadcast(u.room, [frame(S_LOOK, bytes([u.id, p[0], p[1], p[2]]))])
         elif op == C_EMOTE:
             if p[0] <= E_JUMP and u.ready("emote", 0.8, now, 3):
                 u.emote = E_DANCE if p[0] == E_DANCE else 0
@@ -324,10 +348,10 @@ class World:
         elif op == C_JUKE:
             if room.has(F_JUKEBOX) and u.ready("juke", 1.0, now, 2):
                 room.track = (room.track + 1) % (NTRACKS + 1)
-                self.dirty = True
+                self.bump(room)
                 self.broadcast(u.room, [frame(S_JUKE, bytes([room.track]))])
         elif op == C_GAME:
-            self.play(u, room, untile(p[0]), p[1])
+            self.play(u, room, untile(p[0]), bytes(p[1:]))
         elif op == C_CMD:
             self.command(u, room, clean_text(p, 200), now)
         elif op == C_CREATE:
@@ -378,7 +402,7 @@ class World:
                 items[-1] = item(itype(items[-1]), irot(items[-1]) + 1)
                 out = frame(S_ROTATE, bytes([t, items[-1]]))
             elif op == C_PAINT:
-                if p[1] > 8 or pos in room.walls:
+                if p[1] > 16 or pos in room.walls:
                     return
                 if p[1]:
                     room.paint[pos] = p[1]
@@ -425,40 +449,51 @@ class World:
                     return self.notice(u, f"A room can have {MAX_PORTALS} doors to other worlds at most.")
                 room.portals[pos] = (addr, name)
                 out = frame(S_PORTAL, bytes([t]) + addr + name.encode())
-        self.dirty = True
+        self.bump(room)
         self.broadcast(room.id, [out])
 
-    # --- tic-tac-toe ----------------------------------------------------
-    def game_frame(self, pos, g):
-        bits = 0
-        for i, c in enumerate(g["board"]):
-            bits |= c << (2 * i)
-        return frame(S_GAME, bytes([tile(*pos), bits & 255, (bits >> 8) & 255, bits >> 16,
-                                    g["status"], g["x"], g["o"]]))
+    def bump(self, room):
+        """A room changed: move its version on, for it and for everyone watching it live."""
+        room.bump()
+        room.pristine = False
+        self.dirty = True
+        for x in self.users.values():
+            if x.room == room.id:
+                x.cache[room.id] = room.version
 
-    def play(self, u, room, pos, cell):
-        if room.base(pos) != F_GAME:
+    def is_quiet(self, room):
+        if room.quiet == "auto":
+            return sum(1 for x in self.users.values() if x.room == room.id) >= QUIET_AT
+        return room.quiet == "on"
+
+    def update_quiet(self, room):
+        q = self.is_quiet(room)
+        if q != room.was_quiet:
+            room.was_quiet = q
+            self.broadcast(room.id, [frame(S_QUIET, bytes([q]))])
+
+    # --- mini-games -----------------------------------------------------
+    def game_frame(self, pos, g):
+        return frame(S_GAME, bytes([tile(*pos)]) + games.wire(g))
+
+    def play(self, u, room, pos, data):
+        if room.base(pos) != F_GAME or not data:
             return
-        g = room.games.setdefault(pos, dict(board=[0] * 9, status=0, x=0, o=0))
-        if cell == 255:                              # just asking for the board
+        g = room.games.get(pos) or room.games.setdefault(pos, games.new_game(G_TTT, random))
+        if data[0] == GAME_QUERY:                    # just asking for the board
             return self.send(u, [self.game_frame(pos, g)])
-        if cell == 9:                                # new game
-            g.update(board=[0] * 9, status=0, x=0, o=0)
-        elif cell < 9 and g["status"] < 2 and g["board"][cell] == 0:
-            side = "x" if g["status"] == 0 else "o"
-            other = "o" if side == "x" else "x"
-            if g[side] == 0 and g[other] != u.id:
-                g[side] = u.id
-            if g[side] != u.id:
+        if data[0] == GAME_NEW:
+            gtype = data[1] if len(data) > 1 and data[1] in GAMES else g["type"]
+            g = room.games[pos] = games.new_game(gtype, random)
+        elif g["status"] < 2:
+            side = g["status"]
+            mine, theirs = ("x", "o") if side == 0 else ("o", "x")
+            if g[mine] == 0 and g[theirs] != u.id:
+                g[mine] = u.id                       # take the open seat
+            if g[mine] != u.id:
                 return self.notice(u, "It's not your turn - a game needs two players.")
-            mark = 1 if side == "x" else 2
-            g["board"][cell] = mark
-            if any(all(g["board"][i] == mark for i in w) for w in WINS):
-                g["status"] = 2 if mark == 1 else 3
-            elif all(g["board"]):
-                g["status"] = 4
-            else:
-                g["status"] = 1 - g["status"]
+            if not games.move(g, side, data):
+                return
         else:
             return
         self.broadcast(room.id, [self.game_frame(pos, g)])
@@ -476,7 +511,13 @@ class World:
     def command(self, u, room, text, now):
         cmd, _, arg = text.partition(" ")
         cmd, arg = cmd.lower(), arg.strip()
-        if cmd == "go":
+        if cmd == "home":
+            mine = [r for r in self.rooms.values() if u.ident and r.owner == u.ident]
+            if not mine:
+                self.notice(u, "Make a room first: /create <name> [width height]")
+            elif mine[0].id != u.room:
+                self.enter_room(u, mine[0].id)
+        elif cmd == "go":
             r = self.find_room(arg)
             if r is None:
                 self.notice(u, f"No room called '{arg}' here.")
@@ -525,12 +566,16 @@ class World:
 
     def owner_command(self, u, room, cmd, arg):
         target = self.find_user(arg)
-        if cmd == "lock":
-            room.locked = True
-            self.notice(u, "Room locked: only you and people you /allow can come in.")
-        elif cmd == "unlock":
-            room.locked = False
-            self.notice(u, "Room unlocked.")
+        if cmd in ("lock", "unlock"):
+            if room.locked != (cmd == "lock"):
+                room.locked = cmd == "lock"
+                self.bump(room)
+                self.broadcast(room.id, [frame(S_LOCK, bytes([room.locked]))])
+            self.notice(u, "Room locked: only you and people you /allow can come in." if room.locked else "Room unlocked.")
+        elif cmd == "quiet":
+            room.quiet = arg.lower() if arg.lower() in ("on", "off", "auto") else "auto"
+            self.update_quiet(room)
+            self.notice(u, f"Quiet mode: {room.quiet}. When quiet, movement is relayed every {QUIET_GAP:.0f} s to save airtime.")
         elif cmd == "limit":
             room.limit = max(0, min(100, int(arg))) if arg.isdigit() else 0
             self.notice(u, f"Visitor limit: {room.limit}." if room.limit else "No visitor limit.")
@@ -584,6 +629,9 @@ class World:
         rid = next((i for i in range(1, 255) if i not in self.rooms), None)
         if rid is None:
             return self.notice(u, "This world has no room numbers left.")
+        tid, w = (w >> 4) if (w >> 4) in TEMPLATES else 0, w & 15     # template number rides in the size byte
+        if tid:
+            w, h = TEMPLATES[tid][1], TEMPLATES[tid][2]
         w, h = max(MIN_SIZE, min(MAX_SIZE, w)), max(MIN_SIZE, min(MAX_SIZE, h))
         name = clean_text(raw_name, 16) or f"{u.name}'s place"[:16]
         taken = {r.name.lower() for r in self.rooms.values()}
@@ -592,6 +640,10 @@ class World:
             name = f"{base[:14]}{n}"
             n += 1
         room = server_fields(Room(rid, w, h, doors={(0, h // 2): 0}, name=name), u.ident, u.name)
+        if tid:
+            room.style, room.walls = TEMPLATES[tid][3], set(TEMPLATES[tid][4])
+            room.fill(tid)
+            room.template, room.pristine = tid, True
         self.rooms[rid] = room
         self.dirty = True
         RNS.log(f"{u.name} built room '{name}' ({w}x{h})")
@@ -599,6 +651,7 @@ class World:
             n = name.encode()
             self.broadcast(0, [frame(S_ROOMLIST, bytes([1, rid, 0, 0, len(n)]) + n),
                                frame(S_DOOR, bytes([tile(*room.commons_door), rid]))])
+            self.bump(self.rooms[0])
         self.enter_room(u, rid)
         if not room.commons_door:
             self.notice(u, "The Commons has no wall space left for a door, but F1 still lists your room.")
@@ -612,9 +665,12 @@ class World:
                 x.room = None            # nobody left to tell
                 self.enter_room(x, 0, force=True)
         del self.rooms[room.id]
+        for x in self.users.values():    # the number may be reused by a different room later
+            x.cache.pop(room.id, None)
         for r in self.rooms.values():    # close doors that led here
             for pos in [k for k, t in r.doors.items() if t == room.id]:
                 del r.doors[pos]
+                self.bump(r)
                 self.broadcast(r.id, [frame(S_DOOR, bytes([tile(*pos), NO_ROOM]))])
         self.dirty = True
 
@@ -634,19 +690,27 @@ class World:
         return next(iter(room.doors), (0, 0))
 
     def snapshot(self, room, now, u):
-        frames = [frame(S_ROOM, room.encode(1 if room.locked else 0))]
-        for (x, y), (addr, name) in room.portals.items():
-            frames.append(frame(S_PORTAL, bytes([tile(x, y)]) + addr + name.encode()))
-        paint = sorted(room.paint.items())
-        for i in range(0, len(paint), 100):
-            frames.append(frame(S_PAINT, b"".join(bytes([tile(x, y), c]) for (x, y), c in paint[i:i + 100])))
-        items = [(b, tile(x, y)) for (x, y), v in sorted(room.furni.items()) for b in v]
-        for i in range(0, len(items), 100):
-            frames.append(frame(S_FURNI, b"".join(bytes(pair) for pair in items[i:i + 100])))
-        for x in self.users.values():
+        """What a client needs on entering: the whole room, or 5 bytes if its saved copy is current."""
+        quiet = 16 if self.is_quiet(room) else 0
+        if u.cache.get(room.id) == room.version:
+            frames = [frame(S_SAME, bytes([room.id, room.version >> 8, room.version & 255, quiet]))]
+        else:
+            fresh = room.template if room.pristine else 0       # untouched template: its number says it all
+            frames = [frame(S_ROOM, room.encode((1 if room.locked else 0) | (fresh << 1) | quiet))]
+            for (x, y), (addr, name) in room.portals.items():
+                frames.append(frame(S_PORTAL, bytes([tile(x, y)]) + addr + name.encode()))
+            if not fresh:
+                paint = sorted(room.paint.items())
+                for i in range(0, len(paint), 100):
+                    frames.append(frame(S_PAINT, b"".join(bytes([tile(x, y), c]) for (x, y), c in paint[i:i + 100])))
+                items = [(b, tile(x, y)) for (x, y), v in sorted(room.furni.items()) for b in v]
+                for i in range(0, len(items), 100):
+                    frames.append(frame(S_FURNI, b"".join(bytes(pair) for pair in items[i:i + 100])))
+            u.cache[room.id] = room.version
+        for x in self.users.values():        # the joins end the snapshot; the client's own is always there
             if x.room == room.id and x.name:
                 frames.append(frame(S_JOIN, x.join_bytes(now)))
-        return frames + self.roomlist_frames(u)
+        return frames
 
     def enter_room(self, u, rid, force=False):
         now = time.time()
@@ -660,9 +724,12 @@ class World:
         if old is not None:
             self.leave_games(u)
             self.broadcast(old, [frame(S_LEAVE, bytes([u.id]))], skip=u)
-        u.room, u.pos, u.path, u.emote = rid, self.spawn_point(room, old), None, 0
+        u.room, u.pos, u.path, u.emote, u.relay_due = rid, self.spawn_point(room, old), None, 0, False
         self.send(u, self.snapshot(room, now, u))
         self.broadcast(rid, [frame(S_JOIN, u.join_bytes(now))], skip=u)
+        for r in (self.rooms.get(old), room):
+            if r:
+                self.update_quiet(r)
         return True
 
     def tick(self):
@@ -673,6 +740,10 @@ class World:
                 target = self.rooms[u.room].doors.get(u.pos)
                 if target in self.rooms:
                     self.enter_room(u, target)
+            if u.relay_due and now - u.last_relay >= QUIET_GAP:      # quiet room: catch the others up
+                u.relay_due, u.last_relay = False, now
+                dest = u.path[-1] if u.path else u.pos
+                self.broadcast(u.room, [frame(S_WALK, bytes([u.id, tile(*u.current(now)), tile(*dest)]))], skip=u)
             u.out.pump()             # keep queued messages flowing
         if self.dirty and now - self.last_save > 5:
             self.save()

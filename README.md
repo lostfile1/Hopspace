@@ -29,7 +29,7 @@ LoRa, add your RNode there (use the legal frequency for your region):
       enabled = yes
       port = /dev/ttyUSB0
       frequency = 915000000
-      bandwidth = 125000
+      bandwidth = 500000
       txpower = 7
       spreadingfactor = 8
       codingrate = 5
@@ -39,46 +39,54 @@ LoRa, add your RNode there (use the legal frequency for your region):
 | Do this | To |
 |---|---|
 | Rooms button, F1 or Ctrl+1 | room list (busiest first); click a room to visit |
-| Avatar button, F2 or Ctrl+2 | avatar editor: skin, hair colour and style, shirt, pants |
+| Avatar button, F2 or Ctrl+2 | avatar editor: skin, hair, clothes, accessory |
 | Friends button, F3 or Ctrl+3 | friends list; click an online friend to join their room |
 | Build button, F4 or Ctrl+4 | build menu |
-| Left click a tile | walk there |
-| Left click a jukebox | next tune / off (everyone in the room hears it) |
-| Left click a game table | open its tic-tac-toe board |
+| Chat button, F5 or Ctrl+5 | chat log with timestamps (mouse wheel scrolls) |
+| Left click a tile | walk there - you start moving at once |
+| Left click a jukebox | next tune / off (10 tunes; everyone in the room hears it) |
+| Left click a game table | open its board |
 | Type + Enter | chat |
 | `/wave` `/dance` `/jump` | emotes |
 | `/w <name> <message>` | whisper to someone anywhere in the world |
 | `/friend <name>` | ask to be friends, or accept their request |
 | `/go <room>`, `/home` | jump to a room by name / to a room you made |
 | `/sync` | re-send the room if something looks wrong |
-| `/help` | list every command |
+| Help button or `/help` | list every command |
 
-The buttons sit along the top of the window. If your system uses the F-keys
-for something else, use the buttons, Ctrl+1-4, or type `/rooms`, `/avatar`,
-`/friends`, `/build`.
+Green tiles are doors to other rooms; point at one to see where it leads.
+Purple tiles are doors to another world (another server): step on one and the
+client reconnects there. `/back` returns to the world you came from.
 
-Green tiles are doors to other rooms; point at one to see where it leads. Purple tiles are doors to another world
-(another server): step on one and the client reconnects there. `/back`
-returns to the world you came from.
+### Games
+
+A game table holds tic-tac-toe, four in a row, checkers or ships (a small
+battleship: each side hides ships of 3, 2 and 2 squares). Buttons under the
+board start a new game of any kind. The first two people to move take the two
+seats; everyone else in the room can watch.
 
 ## Building your own room
 
 | Do this | To |
 |---|---|
-| `/create <name> [w h]` | make a room (4-14 tiles a side, up to 3 per person); a door to it appears in the Commons |
-| Tab, mouse wheel or F4 | choose an item or tool |
+| `/create <name> [w h]` | make an empty room (4-14 tiles a side, up to 3 per person) |
+| `/template <kind> <name>` | make a furnished room: cafe, lounge, arcade, garden or bedroom |
+| Tab, mouse wheel or the Build menu | choose an item or tool (32 kinds of furniture) |
 | Right click | place the chosen item, or pick up what is there |
+| Ctrl+Z or `/undo` | take back your last building step |
 | "rotate" tool, or middle click | turn an item (rugs change pattern) |
 | "wall" tool | add or remove a wall on a tile |
-| "paint" tool | colour single floor tiles; click a swatch to pick the colour |
+| "paint" tool | colour single floor tiles; click a swatch to pick one of 16 colours |
 | `/floor`, `/walls` | cycle the whole room's floor / wall colour |
 | `/door <room>` then right click | put a door to another room on that tile |
 | `/portal <address> [room]` then right click | put a door to another world |
 | "door" tool on a door | remove it (a room keeps at least one) |
 | `/delete` | delete the room you are standing in |
 
-Small things (lamp, plant, tv, candle, flowers) stack on tables, counters and
-crates. `/address` shows this world's address so others can link to it.
+A see-through preview shows what a right click will do before you click. Small
+things (lamp, plant, tv, computer, candle, flowers, fish tank, radio, teddy)
+stack on tables, desks, counters and crates. Every new room gets a door in the
+Commons. `/address` shows this world's address so others can link to it.
 
 ## Running your room
 
@@ -89,6 +97,23 @@ crates. `/address` shows this world's address so others can link to it.
 | `/ban <name>`, `/unban <name>` | keep someone out |
 | `/lock`, `/unlock` | only you and people you allow can enter |
 | `/limit <n>` | cap visitors (0 = no cap) |
+| `/quiet on`, `off`, `auto` | slow movement updates to save airtime (auto: from 8 people) |
+
+## Just for you
+
+These change only your own screen and send nothing.
+
+| Do this | To |
+|---|---|
+| Drag the window edge, F11 | resize (the game scales with it) / full screen |
+| `/zoom`, Ctrl+wheel, Ctrl+plus/minus | zoom the room in and out |
+| `/light auto`, `day`, `dusk`, `night` | lighting; auto follows your clock, and lamps glow at night |
+| `/sound on`, `off` | footsteps, chat and door sounds, jukebox |
+| `/mute <name>`, `/unmute <name>` | hide someone's chat on your side |
+
+Settings are kept in `~/.hopspace/settings.json`. To move the panel shortcuts
+to other keys, edit its `"keys"` entry, for example
+`"keys": {"rooms": "f6", "chat": "f9"}`.
 
 ## Keys and ownership
 
@@ -101,21 +126,38 @@ its state in `~/.hopspace/world.json` (or the folder given with `--data`).
 ## Why it fits on LoRa
 
 - Walking is one 5-byte message (who, from tile, to tile). Every client runs
-  the same pathfinder, so nobody streams positions.
-- Placing, rotating or painting is 4 bytes; an emote or a look change 3-4;
-  a tic-tac-toe move 4 up, 9 down; a chat line its text + 3.
-- Entering a room costs roughly 100-400 bytes depending on how full it is.
-  Room and friend lists are only sent when you open them.
-- Jukebox music is generated by each client from a tune number - one byte.
-- All art is drawn by the client. Nothing is downloaded.
+  the same pathfinder, so nobody streams positions. Your own avatar moves the
+  moment you click, without waiting for the radio.
+- Placing, rotating or painting is 4 bytes; an emote or a look change 3-5;
+  a game move 4-5 up and 12-27 down.
+- Common chat lines ("hello", "brb", "lol", "thanks" and about 30 more) are
+  sent as a single byte.
+- Rooms are cached. Every room has a version number; the client keeps a copy
+  of each room it has seen and tells the server which versions it holds
+  (3 bytes per room, once per connection). Coming back to an unchanged room
+  costs 5 bytes plus who is in it, where a full furnished room is 100-400.
+- A room made from a template and not yet changed is sent as its template
+  number - no furniture list at all.
+- In a busy room, movement is relayed at most once every 8 seconds per person.
+- Room and friend lists are only sent when you connect or open them.
+- Jukebox music, sound effects, lighting and all art are made by each client.
+  Nothing is downloaded.
 - Messages go over a Reticulum Channel, which resends lost packets and keeps
   them in order, and small messages are batched into one packet when the link
   is busy. If the link itself drops, the client reconnects and returns you to
   the room you were in.
 - Every packet stays under 380 bytes, inside Reticulum's link limit.
 
-On a slow LoRa setting expect a second or more of delay per action, and keep
-rooms to a handful of people - everyone in a room shares the same airtime.
+On a slow LoRa setting expect a second or more of delay for other people's
+actions, and keep rooms to a handful of people - everyone in a room shares
+the same airtime. The client shows bytes sent and received in the top right.
+
+## Files
+
+- `server.py` - the world server
+- `client.py` - the game client
+- `protocol.py` - the wire format both sides share
+- `games.py` - rules for the mini-games (server side)
 
 ## License
 

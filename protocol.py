@@ -8,6 +8,7 @@ anything the radio loses and keeps messages in order.
 Nobody ever sends positions per frame: a walk is one 3-byte message and every
 client runs the same pathfinder locally.
 """
+import random
 from collections import deque
 import RNS
 
@@ -24,16 +25,33 @@ MIN_SIZE, MAX_SIZE = 4, 14
 MAX_DOORS = 8
 MAX_PORTALS = 2         # doors to other worlds, per room
 NO_ROOM = 255           # door target meaning "remove this door"
-NTRACKS = 4             # jukebox tunes (0 = off)
+NTRACKS = 10            # jukebox tunes (0 = off)
+QUIET_AT = 8            # people in a room before movement updates are slowed
+QUIET_GAP = 8.0         # seconds between movement updates per person in a quiet room
 
 # client -> server
 (C_HELLO, C_WALK, C_CHAT, C_GOTO, C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR,
  C_LIST, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE, C_LOOK, C_EMOTE, C_JUKE, C_GAME, C_CMD,
- C_FRIENDS) = range(1, 22)
+ C_FRIENDS, C_CACHE) = range(1, 23)
 # server -> client
 (S_WELCOME, S_ROOM, S_JOIN, S_LEAVE, S_WALK, S_CHAT, S_FURNI, S_UNFURNI, S_ROOMLIST, S_NOTICE,
  S_WALL, S_DOOR, S_STYLE, S_PORTAL, S_PAINT, S_ROTATE, S_LOOK, S_EMOTE, S_JUKE, S_GAME,
- S_WHISPER, S_FRIENDS) = range(0x81, 0x97)
+ S_WHISPER, S_FRIENDS, S_SAME, S_LOCK, S_QUIET) = range(0x81, 0x9A)
+# live messages that change a room's contents: each one moves its version on by exactly one,
+# on the server and on every client in the room, so a cached copy can be checked with 2 bytes
+BUMPS = {S_FURNI, S_UNFURNI, S_ROTATE, S_PAINT, S_STYLE, S_WALL, S_DOOR, S_PORTAL, S_JUKE, S_LOCK}
+
+# chat lines sent as a single byte
+PHRASES = ["hello", "hi", "hey", "bye", "brb", "back", "lol", "haha", "ok", "yes", "no", "thanks",
+           "sorry", "nice", "cool", "wow", "gg", "wb", "afk", "what?", "welcome!", "see you",
+           "good morning", "good night", "follow me", "come here", ":)", ":(", "o/", "?", "!"]
+
+# mini-games on a game table: id -> (name, cells on the wire, bits per cell)
+G_TTT, G_FOUR, G_CHECKERS, G_SHIPS = range(4)
+GAMES = {G_TTT: ("tic-tac-toe", 9, 2), G_FOUR: ("four in a row", 42, 2),
+         G_CHECKERS: ("checkers", 32, 3), G_SHIPS: ("ships", 72, 2)}
+GAME_QUERY, GAME_NEW = 255, 254
+DARK = [i for i in range(64) if (i // 8 + i % 8) % 2]     # the 32 squares checkers is played on
 
 E_NONE, E_WAVE, E_DANCE, E_JUMP = 0, 1, 2, 3
 
@@ -57,7 +75,70 @@ FURNI = {
     14: ("arcade", True, False, False, False),
     15: ("candle", True, False, False, True),
     16: ("flowers", True, False, False, True),
+    17: ("fridge", True, False, False, False),
+    18: ("piano", True, False, False, False),
+    19: ("fish tank", True, False, False, True),
+    20: ("fireplace", True, False, False, False),
+    21: ("bench", False, True, False, False),
+    22: ("beanbag", False, True, False, False),
+    23: ("desk", True, False, True, False),
+    24: ("computer", True, False, False, True),
+    25: ("fence", True, False, False, False),
+    26: ("tree", True, False, False, False),
+    27: ("fountain", True, False, False, False),
+    28: ("statue", True, False, False, False),
+    29: ("radio", True, False, False, True),
+    30: ("teddy", True, False, False, True),
+    31: ("disco tile", False, False, False, False),
 }
+FLAT = (4, 31)          # drawn as part of the floor
+
+# ready-made rooms: both sides know them, so a fresh one is described by its number alone
+#   name -> (w, h, style, walls, [(x, y, type, rot)...], [(x, y, colour)...])
+TEMPLATES = {
+    1: ("cafe", 9, 8, 3 | (4 << 3), [],
+        [(1, 0, 12, 0), (2, 0, 12, 0), (3, 0, 12, 0), (2, 0, 16, 0), (4, 0, 17, 0), (7, 0, 6, 0),
+         (2, 3, 1, 0), (2, 2, 0, 0), (1, 3, 0, 1), (3, 3, 0, 3), (2, 3, 15, 0),
+         (6, 3, 1, 0), (6, 2, 0, 0), (5, 3, 0, 1), (7, 3, 0, 3),
+         (2, 6, 1, 0), (1, 6, 11, 0), (3, 6, 11, 0), (6, 6, 5, 0), (7, 6, 5, 0), (8, 7, 2, 0)],
+        [(x, 1, 4) for x in range(1, 5)]),
+    2: ("lounge", 8, 8, 1 | (5 << 3), [],
+        [(1, 0, 8, 0), (2, 0, 8, 0), (4, 0, 20, 0), (6, 0, 3, 0), (3, 2, 5, 0), (4, 2, 5, 0), (5, 2, 5, 0),
+         (4, 4, 1, 0), (4, 4, 16, 0), (2, 4, 22, 0), (6, 4, 22, 0), (3, 3, 4, 1), (4, 3, 4, 1), (5, 3, 4, 1),
+         (7, 7, 26, 0), (1, 7, 9, 1), (6, 6, 13, 0)],
+        []),
+    3: ("arcade", 9, 7, 4 | (7 << 3), [],
+        [(1, 0, 14, 0), (2, 0, 14, 0), (3, 0, 14, 0), (5, 0, 14, 0), (6, 0, 14, 0), (8, 0, 6, 0),
+         (2, 3, 31, 0), (3, 3, 31, 0), (2, 4, 31, 0), (3, 4, 31, 0), (6, 3, 13, 0), (6, 5, 13, 0),
+         (5, 3, 11, 0), (7, 3, 11, 0), (5, 5, 11, 0), (7, 5, 11, 0), (8, 6, 3, 0)],
+        []),
+    4: ("garden", 10, 9, 2 | (2 << 3), [],
+        [(1, 0, 26, 0), (4, 0, 26, 0), (8, 0, 26, 0), (9, 4, 26, 0), (5, 4, 27, 0),
+         (3, 2, 21, 0), (7, 2, 21, 0), (3, 6, 21, 2), (7, 6, 21, 2), (2, 4, 16, 0), (8, 6, 16, 0),
+         (1, 8, 25, 0), (2, 8, 25, 0), (8, 8, 25, 0), (9, 8, 25, 0), (9, 0, 28, 0)],
+        [(x, 4, 1) for x in range(1, 5)] + [(5, y, 1) for y in (2, 3, 5, 6, 7)]),
+    5: ("bedroom", 7, 7, 5 | (6 << 3), [],
+        [(1, 0, 7, 0), (2, 0, 10, 0), (2, 0, 3, 0), (4, 0, 8, 0), (5, 0, 23, 0), (5, 0, 24, 0), (5, 1, 0, 0),
+         (6, 3, 22, 0), (3, 3, 4, 3), (4, 3, 4, 3), (3, 4, 4, 3), (4, 4, 4, 3), (1, 6, 30, 0), (6, 6, 2, 0), (1, 1, 29, 0)],
+        []),
+}
+
+
+def template_id(name):
+    return next((t for t, v in TEMPLATES.items() if v[0] == name.strip().lower()), 0)
+
+
+def packbits(values, bits):
+    n = 0
+    for i, v in enumerate(values):
+        n |= v << (bits * i)
+    return n.to_bytes((len(values) * bits + 7) // 8, "little")
+
+
+def unpackbits(data, bits, count):
+    n = int.from_bytes(data, "little")
+    return [(n >> (bits * i)) & ((1 << bits) - 1) for i in range(count)]
+
 F_JUKEBOX, F_GAME = 6, 13
 
 
@@ -155,6 +236,37 @@ class Room:
         self.paint = {}                  # (x, y) -> floor colour 1-8
         self.style = 0                   # floor colour (bits 0-2) | wall colour (bits 3-5)
         self.track = 0                   # jukebox tune, 0 = off
+        self.locked = False
+        self.version = random.randrange(65536)   # moves on by one with every change
+
+    def bump(self):
+        self.version = (self.version + 1) % 65536
+
+    def fill(self, tid):
+        """Put a template's furniture and paint in place."""
+        _, _, _, _, _, items, paint = TEMPLATES[tid]
+        self.furni, self.paint = {}, {(x, y): c for x, y, c in paint}
+        for x, y, t, rot in items:
+            self.furni.setdefault((x, y), []).append(item(t, rot))
+
+    # --- saved copies (the client's room cache) ---------------------------
+    def dump(self):
+        return dict(w=self.w, h=self.h, name=self.name, style=self.style, track=self.track,
+                    locked=self.locked, walls=sorted(self.walls),
+                    doors=[[x, y, t] for (x, y), t in self.doors.items()],
+                    portals=[[x, y, a.hex(), n] for (x, y), (a, n) in self.portals.items()],
+                    furni=[[x, y, v] for (x, y), v in self.furni.items()],
+                    paint=[[x, y, c] for (x, y), c in self.paint.items()])
+
+    @classmethod
+    def load(cls, rid, d):
+        r = cls(rid, d["w"], d["h"], {tuple(w) for w in d["walls"]},
+                {(x, y): t for x, y, t in d["doors"]}, d["name"])
+        r.style, r.track, r.locked = d["style"], d["track"], d["locked"]
+        r.portals = {(x, y): (bytes.fromhex(a), n) for x, y, a, n in d["portals"]}
+        r.furni = {(x, y): list(v) for x, y, v in d["furni"]}
+        r.paint = {(x, y): c for x, y, c in d["paint"]}
+        return r
 
     # --- geometry -------------------------------------------------------
     def inside(self, x, y):
@@ -216,20 +328,24 @@ class Room:
             i = y * self.w + x
             mask[i >> 3] |= 1 << (i & 7)
         doors = b"".join(bytes([tile(x, y), r]) for (x, y), r in sorted(self.doors.items()))
-        return (bytes([self.style, self.track, flags, self.id, self.w, self.h]) + bytes(mask)
+        return (bytes([self.style, self.track, flags, self.version >> 8, self.version & 255,
+                       self.id, self.w, self.h]) + bytes(mask)
                 + bytes([len(self.doors)]) + doors + self.name.encode()[:16])
 
     @classmethod
     def decode(cls, p):
-        style, track, flags, rid, w, h = p[:6]
+        """Returns (room, flags). flags: bit 0 locked, bits 1-3 untouched template, bit 4 quiet."""
+        style, track, flags, vh, vl, rid, w, h = p[:8]
         n = (w * h + 7) // 8
-        mask = p[6:6 + n]
+        mask = p[8:8 + n]
         walls = {(i % w, i // w) for i in range(w * h) if mask[i >> 3] & (1 << (i & 7))}
-        nd = p[6 + n]
-        doors, o = {}, 7 + n
+        nd = p[8 + n]
+        doors, o = {}, 9 + n
         for _ in range(nd):
             doors[untile(p[o])] = p[o + 1]
             o += 2
         room = cls(rid, w, h, walls, doors, p[o:].decode("utf-8", "ignore"))
-        room.style, room.track = style, track
+        room.style, room.track, room.locked, room.version = style, track, bool(flags & 1), (vh << 8) | vl
+        if (flags >> 1) & 7 in TEMPLATES:
+            room.fill((flags >> 1) & 7)
         return room, flags

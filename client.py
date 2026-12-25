@@ -4,11 +4,10 @@
     python3 client.py --name Zed                 # joins the first world it hears announce
     python3 client.py --name Zed <world address> # joins a specific world
 
-Rooms, Avatar, Friends and Build have buttons at the top of the window; F1-F4 and
-Ctrl+1-4 open the same panels.  /help lists every command.
-Left click: walk, or use a jukebox / game table.  Type + Enter: chat.
+Rooms, Avatar, Friends, Build and Chat have buttons at the top of the window; F1-F5 and
+Ctrl+1-5 open the same panels.  The Help button (or /help) lists every command.
 """
-import argparse, array, json, math, os, queue, random, threading, time, zlib
+import argparse, array, json, math, os, queue, random, threading, time, warnings, zlib
 import pygame
 import RNS
 from protocol import *
@@ -19,74 +18,122 @@ HOME = os.path.expanduser("~/.hopspace")
 
 TOOLS = [FURNI[i][0] for i in sorted(FURNI)] + ["wall", "door", "world door", "paint", "rotate"]
 T_WALL, T_DOOR, T_PORTAL, T_PAINT, T_ROTATE = range(len(FURNI), len(FURNI) + 5)
-SURFACE_H = {1: 20, 10: 22, 12: 26}     # how high a stacked item sits on each surface
+SURFACE_H = {1: 20, 10: 22, 12: 26, 23: 20}     # how high a stacked item sits on each surface
+GLOW = {3: 44, 15: 18, 9: 14, 20: 18, 14: 30, 24: 12, 31: 0, 19: 8}   # lit items: glow height
 
 SKIN = [(255, 219, 172), (241, 194, 125), (224, 172, 105), (198, 134, 66), (141, 85, 36), (255, 205, 180), (120, 72, 40), (233, 185, 149)]
 HAIR = [(40, 30, 20), (120, 70, 20), (230, 200, 90), (190, 60, 40), (90, 90, 100), (255, 90, 200), (60, 200, 220), (240, 240, 240)]
 CLOTH = [(220, 60, 60), (60, 120, 220), (60, 180, 90), (240, 190, 40), (160, 80, 200), (240, 130, 40), (40, 200, 200), (240, 240, 240),
          (50, 50, 60), (255, 120, 170), (120, 90, 60), (100, 140, 60), (30, 60, 120), (180, 180, 190), (130, 30, 50), (90, 220, 150)]
-FLOORS = [(162, 150, 120), (120, 150, 172), (128, 170, 118), (192, 132, 110), (92, 92, 112), (222, 200, 222), (64, 142, 152), (204, 182, 92)]
+FLOORS = [(162, 150, 120), (120, 150, 172), (128, 170, 118), (192, 132, 110), (92, 92, 112), (222, 200, 222), (64, 142, 152), (204, 182, 92),
+          (236, 236, 228), (44, 44, 52), (150, 92, 70), (96, 130, 196), (200, 100, 150), (110, 190, 170), (232, 150, 80), (130, 100, 170)]
 WALLS = [(88, 74, 130), (132, 80, 82), (70, 112, 100), (110, 110, 122), (150, 120, 72), (60, 82, 142), (150, 90, 140), (52, 52, 62)]
 RUGS = [((200, 70, 90), (240, 190, 90)), ((60, 110, 190), (220, 230, 250)), ((70, 150, 90), (230, 220, 140)), ((120, 70, 160), (250, 170, 210))]
-# avatar look bits: (label, shift, bits, palette)
-LOOK_PARTS = [("Skin", 0, 3, SKIN), ("Hair colour", 3, 3, HAIR), ("Hair style", 14, 2, None), ("Shirt", 6, 4, CLOTH), ("Pants", 10, 4, CLOTH)]
-HAIR_STYLES = ["short", "long", "mohawk", "beanie"]
-# jukebox tunes: semitones from A4, None = rest
+HAIR_STYLES = ["short", "long", "mohawk", "beanie", "ponytail", "afro", "bob", "spiky"]
+ACCESSORIES = ["none", "glasses", "shades", "headphones", "cap", "crown", "bow", "scarf"]
+# avatar look bits: (label, shift, bits, colours or names)
+LOOK_PARTS = [("Skin", 0, 3, SKIN), ("Hair colour", 3, 3, HAIR), ("Hair style", 14, 3, HAIR_STYLES),
+              ("Shirt", 6, 4, CLOTH), ("Pants", 10, 4, CLOTH), ("Accessory", 17, 3, ACCESSORIES)]
+# jukebox tunes: (seconds per step, semitones from A4; None = rest)
 TUNES = [
     (0.16, [0, 3, 7, 12, 7, 3, 0, None, -2, 2, 5, 10, 5, 2, -2, None]),
     (0.14, [0, 4, 7, 4, 5, 9, 12, 9, 7, 4, 0, None, 2, 5, 9, None]),
     (0.26, [0, None, 7, None, 5, None, 3, None, 0, None, -5, None, -2, None, 0, None]),
     (0.11, [0, 2, 3, 5, 7, 8, 10, 12, 10, 8, 7, 5, 3, 2, 0, None]),
+    (0.18, [-12, 0, -12, 0, -9, 3, -9, 3, -7, 5, -7, 5, -5, 7, -5, 7]),
+    (0.13, [12, 7, 3, 7, 12, 7, 3, 7, 10, 7, 2, 7, 10, 7, 2, 7]),
+    (0.22, [0, 0, 7, 7, 9, 9, 7, None, 5, 5, 4, 4, 2, 2, 0, None]),
+    (0.15, [0, None, 0, 3, None, 3, 5, None, 5, 6, 5, 3, 0, None, -2, None]),
+    (0.30, [-5, 0, 4, 7, 4, 0, -5, None, -7, -2, 2, 5, 2, -2, -7, None]),
+    (0.10, [0, 12, 0, 12, 3, 15, 3, 15, 5, 17, 5, 17, 7, 19, 7, 19]),
 ]
 HELP = [
-    "Panels: buttons at the top, F1-F4, Ctrl+1-4, or /rooms /avatar /friends /build",
-    "/go <room>  /home  /sync  /address  /back  /quit",
+    "Panels: buttons at the top, F1-F5, Ctrl+1-5.   /go <room>  /home  /sync  /address  /back  /quit",
     "/wave /dance /jump    /w <name> <msg> whispers    /friend <name>  /unfriend <name>",
-    "Build: /create <name> [w h]  /delete  /floor  /walls  /door <room>  /portal <address> [room]",
-    "Right click uses the chosen tool (Tab, wheel or F4). Small items stack on tables.",
-    "Owner: /kick /ban /unban /allow /disallow <name>   /lock  /unlock  /limit <n>",
+    "Build: /create <name> [w h]   /template <kind> <name>  (/templates lists kinds)   /delete",
+    "  /floor  /walls  /door <room>  /portal <address> [room]   Ctrl+Z or /undo takes back a step",
+    "Right click uses the chosen tool (Tab, wheel or Build). Small items stack on tables.",
+    "Owner: /kick /ban /unban /allow /disallow <name>   /lock  /unlock  /limit <n>  /quiet on|off|auto",
+    "Just for you: /sound on|off   /light auto|day|dusk|night   /zoom   /mute <name>  /unmute <name>   F11",
 ]
+DEFAULTS = {"sound": True, "light": "auto", "zoom": 1, "muted": [],
+            "keys": {"rooms": "f1", "avatar": "f2", "friends": "f3", "build": "f4", "chat": "f5"}}
+PANEL_OF = {"rooms": "rooms", "avatar": "look", "friends": "friends", "build": "build", "chat": "chat"}
 
 
 def shade(c, k):
     return tuple(min(255, int(v * k)) for v in c)
 
 
-class Audio:
-    """Square-wave chiptunes for the jukebox, generated here - nothing is sent over the air."""
+def load_json(name, default):
+    try:
+        with open(os.path.join(HOME, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
 
-    def __init__(self):
-        self.sounds, self.playing = {}, 0
+
+def save_json(name, data):
+    os.makedirs(HOME, exist_ok=True)
+    tmp = os.path.join(HOME, name + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, os.path.join(HOME, name))
+
+
+class Audio:
+    """Jukebox tunes and sound effects, all generated here - nothing is sent over the air."""
+
+    def __init__(self, on=True):
+        self.tunes, self.playing, self.on, self.sfx = {}, 0, on, {}
         try:
             pygame.mixer.init(22050, -16, 1, 512)
+            self.music = pygame.mixer.Channel(0)
+            pygame.mixer.set_reserved(1)
             self.ok = True
         except pygame.error:
             self.ok = False
+            return
+        for name, spec in dict(step=[(90, 60, 0.04, 900)], chat=[(880, 880, 0.04, 1800), (1320, 1320, 0.05, 1800)],
+                               door=[(300, 700, 0.16, 1500)], pop=[(500, 240, 0.06, 1800)],
+                               ding=[(990, 990, 0.07, 1600), (1480, 1480, 0.12, 1400)],
+                               whisper=[(660, 660, 0.06, 1500), (660, 990, 0.12, 1500)],
+                               join=[(520, 780, 0.1, 1200)]).items():
+            buf = array.array("h")
+            for f0, f1, dur, vol in spec:
+                buf.extend(self.tone(f0, f1, dur, vol))
+            self.sfx[name] = pygame.mixer.Sound(buffer=buf.tobytes())
+
+    @staticmethod
+    def tone(f0, f1, dur, vol):
+        n, phase, out = int(22050 * dur), 0.0, []
+        for i in range(n):
+            phase += (f0 + (f1 - f0) * i / n) / 22050
+            out.append(int((vol if phase % 1 < 0.5 else -vol) * (1 - i / n)))
+        return out
+
+    def effect(self, name):
+        if self.ok and self.on:
+            self.sfx[name].play()
 
     def build(self, track):
         step, notes = TUNES[track - 1]
-        n = int(22050 * step)
         buf = array.array("h")
         for note in notes:
-            if note is None:
-                buf.extend([0] * n)
-                continue
-            period = 22050 / (440 * 2 ** (note / 12))
-            for i in range(n):
-                amp = 4200 * (1 - i / n) ** 0.7
-                buf.append(int(amp if (i % period) < period / 2 else -amp))
+            n = int(22050 * step)
+            buf.extend([0] * n if note is None else self.tone(440 * 2 ** (note / 12), 440 * 2 ** (note / 12), step, 3600))
         return pygame.mixer.Sound(buffer=buf.tobytes())
 
     def play(self, track):
+        track = track if self.on and 0 <= track <= len(TUNES) else 0
         if not self.ok or track == self.playing:
-            self.playing = track
             return
-        pygame.mixer.stop()
+        self.music.stop()
         self.playing = track
         if track:
-            if track not in self.sounds:
-                self.sounds[track] = self.build(track)
-            self.sounds[track].play(-1)
+            if track not in self.tunes:
+                self.tunes[track] = self.build(track)
+            self.music.play(self.tunes[track], -1)
 
 
 class Net:
@@ -103,6 +150,7 @@ class Net:
         self.gen = 0                 # bumps on every (re)connect so stale callbacks are ignored
         self.history = []            # worlds we came from, for /back
         self.pending_room = None     # room to enter after arriving in another world
+        self.cache = {}              # room id -> {"v": version, "room": saved copy} for this world
         if configdir is not False:
             self.rns = RNS.Reticulum(configdir)
         # a persistent key proves who you are: your rooms and friends follow it
@@ -122,12 +170,23 @@ class Net:
         if self.dest_hash is None:
             self.dest_hash = destination_hash
 
+    def cache_file(self):
+        return f"rooms_{self.name}_{self.dest_hash.hex()}.json"
+
+    def save_cache(self):
+        if self.dest_hash:
+            save_json(self.cache_file(), self.cache)
+
     def connect(self, gen):
         if self.dest_hash is None:
             self.status = "listening for a world announce..."
             while self.dest_hash is None:
                 time.sleep(0.2)
         h = self.dest_hash
+        try:
+            self.cache = {int(k): v for k, v in load_json(self.cache_file(), {}).items()}
+        except (ValueError, AttributeError):
+            self.cache = {}
         tries = 0
         while not RNS.Transport.has_path(h):
             self.status = "finding a path to the world...  (/back to give up)" if self.history else "finding a path to the world..."
@@ -156,8 +215,12 @@ class Net:
         self.out = Outbox(link)
         self.out.channel.add_message_handler(lambda m: self.on_message(m, gen))
         self.status = "connected"
+        # which rooms we already hold a copy of (3 bytes each), so the server can skip resending them
+        known = [(rid, e["v"]) for rid, e in list(self.cache.items())[-80:]]
+        if known:
+            self.send(C_CACHE, b"".join(bytes([rid, v >> 8, v & 255]) for rid, v in known))
         # prove we hold our key by signing this link's unique id
-        self.send(C_HELLO, bytes([self.look >> 8, self.look & 255]) + self.identity.get_public_key()
+        self.send(C_HELLO, self.look.to_bytes(3, "big") + self.identity.get_public_key()
                   + self.identity.sign(link.link_id) + self.name.encode()[:MAX_NAME])
 
     def on_down(self, gen):
@@ -226,40 +289,79 @@ class Avatar:
                 return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f), True
         return (float(self.pos[0]), float(self.pos[1])), False
 
+    def tile(self, now):
+        """The whole tile we have reached (the same rule the server uses)."""
+        if not self.path:
+            return self.pos
+        i = int((now - self.start) / STEP_TIME)
+        return self.pos if i < 1 else self.path[min(i, len(self.path)) - 1]
+
 
 class Game:
     def __init__(self, net):
         pygame.display.init()
         pygame.font.init()
         self.net = net
-        self.audio = Audio()
-        self.screen = pygame.display.set_mode((W, H))
+        self.settings = {**DEFAULTS, **load_json("settings.json", {})}
+        self.settings["keys"] = {**DEFAULTS["keys"], **self.settings.get("keys", {})}
+        self.audio = Audio(self.settings["sound"])
+        try:        # a resizable window that scales the whole game with it
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self.screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
+        except pygame.error:
+            self.screen = pygame.display.set_mode((W, H))
         pygame.display.set_caption("Hopspace")
         pygame.key.set_repeat(400, 40)
         self.font = pygame.font.Font(None, 20)
         self.small = pygame.font.Font(None, 16)
         self.big = pygame.font.Font(None, 36)
         self.clock = pygame.time.Clock()
+        self.window = self.screen                    # the real window; self.screen is whatever we draw on
+        self.scene = pygame.Surface((W, H))          # the room, before zoom and lighting
+        self.ghost = pygame.Surface((160, 180), pygame.SRCALPHA)
+        self.shadow = pygame.Surface((22, 9), pygame.SRCALPHA)
+        pygame.draw.ellipse(self.shadow, (0, 0, 0, 70), (0, 0, 22, 9))
+        self.glow = pygame.Surface((150, 150))
+        for r in range(75, 0, -3):
+            k = (1 - r / 75) ** 2
+            pygame.draw.circle(self.glow, (int(105 * k), int(80 * k), int(34 * k)), (75, 75), r)
+        self.keymap = {}
+        for action, key in self.settings["keys"].items():
+            try:
+                self.keymap[pygame.key.key_code(str(key))] = PANEL_OF[action]
+            except (ValueError, KeyError):
+                pass
         self.room = None
-        self.locked = False
+        self.version, self.loading = 0, False
+        self.quiet = False
         self.users = {}
         self.me = None
         self.world = ""
         self.roomlist = {}      # id -> (name, count, mine, locked)
         self.friends = []       # (status, room id, name)
-        self.games = {}         # tile -> (board, status, x id, o id)
-        self.bubbles = []       # [text, x, y, born]
-        self.log = []           # (text, colour, time)
+        self.games = {}         # tile -> (type, status, x id, o id, cells)
+        self.pick = None        # checkers piece chosen to move
+        self.bubbles = []       # [text, scene x, y, born]
+        self.log = []           # (text, colour, time)   recent lines above the chat bar
+        self.history = []       # (time, text, colour)   everything, for the chat panel
+        self.scroll = 0
         self.text = ""
         self.sel = 0
         self.paint = 1
         self.last_walk = 0
+        self.walks = []         # destinations we started walking to before the server confirmed
+        self.walk_sent = 0
+        self.steps = 0
+        self.undo = []          # (label, [(op, payload)...], check)
         self.door_to = None     # room id the door tool points at
         self.portal_to = None   # (world address, room name) for the world door tool
-        self.panel = None       # None | "rooms" | "friends" | "look" | "build" | ("game", tile)
+        self.panel = None       # None | "rooms" | "friends" | "look" | "build" | "chat" | ("game", tile)
         self.was_moving = False
         self.retry_at, self.retry_room = 0, None   # automatic reconnect after a dropped link
         self.held = set()       # shortcut keys currently down, so holding one acts once
+        self.view = (1, 0, 0)   # zoom, x offset, y offset from scene to window
+        self.asked_list = False
         self.running = True
 
     # --- coordinates ----------------------------------------------------
@@ -271,22 +373,55 @@ class Game:
         ox, oy = self.origin()
         return ox + (x - y) * TW, oy + (x + y) * TH
 
+    def unzoom(self, pos):
+        z, ox, oy = self.view
+        return (pos[0] - ox) / z, (pos[1] - oy) / z
+
     def to_tile(self, mx, my):
+        mx, my = self.unzoom((mx, my))
         ox, oy = self.origin()
         a, b = (mx - ox) / TW, (my - oy) / TH
         return round((a + b) / 2), round((b - a) / 2)
 
-    # --- network events -------------------------------------------------
+    # --- messages on screen ---------------------------------------------
     def say(self, text, colour=(255, 230, 140)):
         self.log.append((text, colour, time.time()))
-        self.log = self.log[-7:]
+        self.log = self.log[-8:]
+        self.history.append((time.time(), text, colour))
+        self.history = self.history[-300:]
 
+    def set(self, key, value):
+        self.settings[key] = value
+        save_json("settings.json", self.settings)
+
+    # --- room cache -----------------------------------------------------
+    def stash(self):
+        """Keep a copy of the room we are leaving so coming back costs almost nothing."""
+        if self.room and not self.loading:
+            self.net.cache[self.room.id] = {"v": self.version, "room": self.room.dump()}
+            self.net.save_cache()
+
+    def enter(self, room, flags):
+        self.room, self.version, self.loading = room, room.version, True
+        self.quiet = bool(flags & 16)
+        self.users, self.bubbles, self.games, self.walks, self.undo = {}, [], {}, [], []
+        self.asked_list = False
+        if isinstance(self.panel, tuple):
+            self.panel = None
+        self.audio.play(room.track)
+        self.audio.effect("door")
+
+    # --- network events -------------------------------------------------
     def handle(self, op, p):
         now = time.time()
+        r = self.room
+        if r is not None and op in BUMPS and not self.loading:
+            self.version = (self.version + 1) % 65536     # stays in step with the server's count
         if op is None:
+            self.stash()
             if p == b"lost":             # the radio link dropped: come back to the same room
                 self.retry_at = now + 3
-                self.retry_room = self.room.name if self.room else self.retry_room
+                self.retry_room = r.name if r else self.retry_room
             self.room, self.users, self.panel = None, {}, None
             self.audio.play(0)
         elif op == S_WELCOME:
@@ -295,12 +430,18 @@ class Game:
                 self.net.send(C_CMD, f"go {self.net.pending_room}".encode())
                 self.net.pending_room = None
         elif op == S_ROOM:
-            self.room, flags = Room.decode(p)
-            self.locked = bool(flags & 1)
-            self.users, self.bubbles, self.games = {}, [], {}
-            if isinstance(self.panel, tuple):
-                self.panel = None
-            self.audio.play(self.room.track)
+            self.stash()
+            self.enter(*Room.decode(p))
+        elif op == S_SAME:
+            self.stash()
+            saved = self.net.cache.get(p[0])
+            if not saved or saved["v"] != (p[1] << 8) | p[2]:
+                self.room = None                     # our copy is gone: ask for the whole room
+                self.net.send(C_GOTO, bytes([p[0]]))
+            else:
+                room = Room.load(p[0], saved["room"])
+                room.version = saved["v"]
+                self.enter(room, p[3])
         elif op == S_ROOMLIST:
             if p[0] == 0:
                 self.roomlist = {}
@@ -318,77 +459,108 @@ class Game:
                 n = p[i + 2]
                 self.friends.append((p[i], p[i + 1], p[i + 3:i + 3 + n].decode("utf-8", "ignore")))
                 i += 3 + n
+            if any(st == 1 and rid not in self.roomlist for st, rid, _ in self.friends):
+                self.net.send(C_LIST)
         elif op == S_NOTICE:
             self.say(p.decode("utf-8", "ignore"))
+            self.audio.effect("ding")
         elif op == S_WHISPER:
             n = p[1]
             who, msg = p[2:2 + n].decode("utf-8", "ignore"), p[2 + n:].decode("utf-8", "ignore")
-            self.say(f"[to {who}] {msg}" if p[0] else f"[{who} whispers] {msg}", (255, 150, 210))
-        elif self.room is None:
+            if p[0] or who.lower() not in self.settings["muted"]:
+                self.say(f"[to {who}] {msg}" if p[0] else f"[{who} whispers] {msg}", (255, 150, 210))
+                self.audio.effect("whisper")
+        elif r is None:
             return
         elif op == S_FURNI:
             for i in range(0, len(p) - 1, 2):
-                self.room.furni.setdefault(untile(p[i + 1]), []).append(p[i])
+                r.furni.setdefault(untile(p[i + 1]), []).append(p[i])
+            if not self.loading:
+                self.audio.effect("pop")
         elif op == S_UNFURNI:
-            items = self.room.furni.get(untile(p[0]))
+            items = r.furni.get(untile(p[0]))
             if items:
                 items.pop()
                 if not items:
-                    del self.room.furni[untile(p[0])]
+                    del r.furni[untile(p[0])]
                     self.games.pop(untile(p[0]), None)
+            self.audio.effect("pop")
         elif op == S_ROTATE:
-            items = self.room.furni.get(untile(p[0]))
+            items = r.furni.get(untile(p[0]))
             if items:
                 items[-1] = p[1]
         elif op == S_PAINT:
             for i in range(0, len(p) - 1, 2):
                 if p[i + 1]:
-                    self.room.paint[untile(p[i])] = p[i + 1]
+                    r.paint[untile(p[i])] = p[i + 1]
                 else:
-                    self.room.paint.pop(untile(p[i]), None)
+                    r.paint.pop(untile(p[i]), None)
         elif op == S_STYLE:
-            self.room.style = p[0]
+            r.style = p[0]
+        elif op == S_LOCK:
+            r.locked = bool(p[0])
+        elif op == S_QUIET:
+            self.quiet = bool(p[0])
+            self.say("This room is busy: movement updates are slowed to save airtime." if self.quiet
+                     else "Movement updates are back to normal.")
         elif op == S_WALL:
-            (self.room.walls.add if p[1] else self.room.walls.discard)(untile(p[0]))
+            (r.walls.add if p[1] else r.walls.discard)(untile(p[0]))
+            self.audio.effect("pop")
         elif op == S_DOOR:
             if p[1] == NO_ROOM:
-                self.room.doors.pop(untile(p[0]), None)
-                self.room.portals.pop(untile(p[0]), None)
+                r.doors.pop(untile(p[0]), None)
+                r.portals.pop(untile(p[0]), None)
             else:
-                self.room.doors[untile(p[0])] = p[1]
-                if p[1] not in self.roomlist:
-                    self.net.send(C_LIST)        # a door to a room we have not heard of yet
+                r.doors[untile(p[0])] = p[1]
         elif op == S_PORTAL:
-            self.room.portals[untile(p[0])] = (bytes(p[1:17]), p[17:].decode("utf-8", "ignore"))
+            r.portals[untile(p[0])] = (bytes(p[1:17]), p[17:].decode("utf-8", "ignore"))
         elif op == S_JOIN:
-            self.users[p[0]] = Avatar(p[0], p[5:].decode("utf-8", "ignore"), (p[2] << 8) | p[3], untile(p[1]), p[4])
+            look = (p[2] << 8) | p[3] | ((p[4] >> 2) << 16)
+            self.users[p[0]] = Avatar(p[0], p[5:].decode("utf-8", "ignore"), look, untile(p[1]), p[4] & 3)
+            if self.loading:
+                self.loading = False     # the first join marks the end of the room's contents
+            elif p[0] != self.me:
+                self.audio.effect("join")
         elif op == S_LEAVE:
             self.users.pop(p[0], None)
         elif op == S_WALK:
             u = self.users.get(p[0])
-            if u:
+            dest = untile(p[2])
+            if u and p[0] == self.me and dest in self.walks:
+                del self.walks[:self.walks.index(dest) + 1]      # the walk we already started
+            elif u:
                 u.pos, u.emote = untile(p[1]), 0
-                u.path, u.start = self.room.find_path(u.pos, untile(p[2])), now
+                u.path, u.start = r.find_path(u.pos, dest), now
         elif op == S_LOOK:
             if p[0] in self.users:
-                self.users[p[0]].look = (p[1] << 8) | p[2]
+                self.users[p[0]].look = (p[1] << 16) | (p[2] << 8) | p[3]
         elif op == S_EMOTE:
             if p[0] in self.users:
                 self.users[p[0]].emote, self.users[p[0]].emote_start = p[1], now
         elif op == S_JUKE:
-            self.room.track = p[0]
+            r.track = p[0]
             self.audio.play(p[0])
         elif op == S_GAME:
-            bits = p[1] | (p[2] << 8) | (p[3] << 16)
-            self.games[untile(p[0])] = ([(bits >> (2 * i)) & 3 for i in range(9)], p[4], p[5], p[6])
+            gtype = p[1]
+            if gtype in GAMES:
+                self.games[untile(p[0])] = (gtype, p[2], p[3], p[4], unpackbits(bytes(p[5:]), GAMES[gtype][2], GAMES[gtype][1]))
         elif op == S_CHAT:
             u = self.users.get(p[0])
-            if u:
+            if u and u.name.lower() not in self.settings["muted"]:
+                raw = bytes(p[1:])
+                text = PHRASES[raw[0] - 1] if len(raw) == 1 and 0 < raw[0] <= len(PHRASES) else raw.decode("utf-8", "ignore")
                 (fx, fy), _ = u.where(now)
                 sx, _ = self.to_screen(fx, fy)
                 for b in self.bubbles:
                     b[2] -= 26
-                self.bubbles.append([f"{u.name}: {p[1:].decode('utf-8', 'ignore')}", sx, 118, now])
+                self.bubbles.append([f"{u.name}: {text}", sx, 118, now])
+                self.history.append((now, f"{u.name}: {text}", (230, 230, 240)))
+                if p[0] != self.me:
+                    self.audio.effect("chat")
+        if self.room and not self.loading and not self.asked_list and \
+                any(t not in self.roomlist for t in self.room.doors.values()):
+            self.asked_list = True
+            self.net.send(C_LIST)            # a door leads somewhere we have no name for
 
     # --- commands -------------------------------------------------------
     def find_room(self, arg):
@@ -398,8 +570,10 @@ class Game:
         return hits[0] if hits else None
 
     def toolbar(self):
-        names = [("Rooms F1", "rooms"), ("Avatar F2", "look"), ("Friends F3", "friends"), ("Build F4", "build"), ("Help", "help")]
-        return [(panel, pygame.Rect(10 + i * 88, 27, 84, 20), label) for i, (label, panel) in enumerate(names)]
+        k = self.settings["keys"]
+        names = [("Rooms", "rooms"), ("Avatar", "avatar"), ("Friends", "friends"), ("Build", "build"), ("Chat", "chat")]
+        out = [(PANEL_OF[a], pygame.Rect(10 + i * 88, 27, 84, 20), f"{label} {str(k[a]).upper()}") for i, (label, a) in enumerate(names)]
+        return out + [("help", pygame.Rect(10 + 5 * 88, 27, 60, 20), "Help")]
 
     def open_panel(self, name):
         if name == "help":
@@ -407,10 +581,31 @@ class Game:
                 self.say(line, (150, 220, 200))
             return
         self.panel = None if self.panel == name else name
+        self.scroll = 0
         if self.panel == "rooms":
             self.net.send(C_LIST)        # ask for fresh visitor counts
         elif self.panel == "friends":
             self.net.send(C_FRIENDS)
+
+    def build(self, op, payload, label=None, inverse=None, check=None):
+        """Send a building action and remember how to take it back."""
+        self.net.send(op, payload)
+        if inverse:
+            self.undo.append((label, inverse, check))
+            self.undo = self.undo[-30:]
+
+    def undo_last(self):
+        while self.undo:
+            label, inverse, check = self.undo.pop()
+            if check is None or check():
+                for op, payload in inverse:
+                    self.net.send(op, payload)
+                return self.say(f"Undid: {label}")
+        self.say("Nothing to undo.")
+
+    def set_zoom(self, z):
+        self.set("zoom", z)
+        self.say(f"Zoom {z}x")
 
     def command(self, line):
         cmd, _, arg = line[1:].partition(" ")
@@ -452,35 +647,61 @@ class Game:
             parts = arg.split()
             w = h = 8
             if len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
-                w, h = min(int(parts[-2]), 255), min(int(parts[-1]), 255)
+                w, h = max(1, min(int(parts[-2]), 15)), min(int(parts[-1]), 255)
                 parts = parts[:-2]
             send(C_CREATE, bytes([w, h]) + " ".join(parts).encode()[:16])
+        elif cmd == "template":
+            kind, _, name = arg.partition(" ")
+            tid = template_id(kind)
+            if not tid:
+                return self.say("Kinds: " + ", ".join(v[0] for v in TEMPLATES.values()) + "   e.g. /template cafe My Place")
+            send(C_CREATE, bytes([tid << 4, 0]) + name.strip().encode()[:16])
+        elif cmd == "templates":
+            self.say("Ready-made rooms: " + ", ".join(v[0] for v in TEMPLATES.values()) + "   use /template <kind> <name>")
         elif cmd == "delete":
             send(C_DELETE)
-        elif cmd == "home":
-            mine = [rid for rid, v in self.roomlist.items() if v[2]]
-            if mine:
-                send(C_GOTO, bytes([mine[0]]))
-            else:
-                self.say("make a room first: /create <name> [width height]")
-        elif cmd in ("rooms", "friends", "build", "help"):
+        elif cmd == "undo":
+            self.undo_last()
+        elif cmd in ("rooms", "friends", "build", "help", "chat"):
             self.open_panel(cmd)
         elif cmd in ("avatar", "look"):
             self.open_panel("look")
         elif cmd in ("floor", "walls") and self.room:
-            st = self.room.style
-            st = (st & 0x38) | ((st + 1) & 7) if cmd == "floor" else (st & 7) | ((((st >> 3) + 1) & 7) << 3)
-            send(C_STYLE, bytes([st]))
+            old = self.room.style
+            st = (old & 0x38) | ((old + 1) & 7) if cmd == "floor" else (old & 7) | ((((old >> 3) + 1) & 7) << 3)
+            self.build(C_STYLE, bytes([st]), f"{cmd} colour", [(C_STYLE, bytes([old]))])
         elif cmd in ("wave", "dance", "jump"):
             e = {"wave": E_WAVE, "dance": E_DANCE, "jump": E_JUMP}[cmd]
             me = self.users.get(self.me)
             send(C_EMOTE, bytes([E_NONE if e == E_DANCE and me and me.emote == E_DANCE else e]))
+        elif cmd == "sound":
+            on = arg.lower() != "off" if arg else not self.settings["sound"]
+            self.set("sound", on)
+            self.audio.on = on
+            self.audio.play(self.room.track if self.room else 0)
+            self.say("Sound on." if on else "Sound off.")
+        elif cmd == "light":
+            self.set("light", arg.lower() if arg.lower() in ("auto", "day", "dusk", "night") else "auto")
+            self.say(f"Lighting: {self.settings['light']}")
+        elif cmd == "zoom":
+            try:
+                self.set_zoom(max(1, min(3, float(arg))))
+            except ValueError:
+                self.set_zoom({1: 1.5, 1.5: 2}.get(self.settings["zoom"], 1))
+        elif cmd in ("mute", "unmute"):
+            muted = [m for m in self.settings["muted"] if m != arg.lower()]
+            if cmd == "mute" and arg:
+                muted.append(arg.lower())
+            self.set("muted", muted)
+            self.say(f"Muted on your side: {', '.join(muted) or 'nobody'}")
         elif cmd == "quit":
             self.running = False
         elif cmd:
             send(C_CMD, line[1:].encode()[:200])      # the server handles the rest
 
     # --- panels ---------------------------------------------------------
+    BUTTON = pygame.Rect(W // 2 - 70, 470, 140, 32)
+
     def room_rows(self):
         rooms = sorted(self.roomlist.items(), key=lambda kv: (-kv[1][1], not kv[1][2], kv[1][0].lower()))
         return [(rid, v, pygame.Rect(W // 2 - 190, 138 + i * 26, 380, 24)) for i, (rid, v) in enumerate(rooms[:16])]
@@ -490,19 +711,55 @@ class Game:
         return [(f, pygame.Rect(W // 2 - 190, 138 + i * 26, 380, 24)) for i, f in enumerate(order[:16])]
 
     def tool_rows(self):
-        return [(i, pygame.Rect(W // 2 - 196 + (i % 3) * 132, 138 + (i // 3) * 30, 126, 26)) for i in range(len(TOOLS))]
+        return [(i, pygame.Rect(W // 2 - 200 + (i % 4) * 101, 136 + (i // 4) * 30, 97, 26)) for i in range(len(TOOLS))]
 
     def look_rows(self):
-        return [(part, pygame.Rect(W // 2 - 10, 150 + i * 44, 30, 30), pygame.Rect(W // 2 + 150, 150 + i * 44, 30, 30))
+        return [(part, pygame.Rect(W // 2 - 10, 146 + i * 44, 30, 30), pygame.Rect(W // 2 + 150, 146 + i * 44, 30, 30))
                 for i, part in enumerate(LOOK_PARTS)]
 
-    def game_cells(self):
-        return [pygame.Rect(W // 2 - 96 + (i % 3) * 64, 190 + (i // 3) * 64, 60, 60) for i in range(9)]
+    def game_buttons(self):
+        return [(g, pygame.Rect(W // 2 - 200 + i * 101, 484, 97, 26)) for i, g in enumerate(GAMES)]
 
-    BUTTON = pygame.Rect(W // 2 - 70, 400, 140, 32)
+    def game_cells(self, gtype):
+        """(index, rectangle) for every square of a game's board."""
+        if gtype == G_TTT:
+            return [(i, pygame.Rect(W // 2 - 96 + (i % 3) * 64, 200 + (i // 3) * 64, 60, 60)) for i in range(9)]
+        if gtype == G_FOUR:
+            return [(i, pygame.Rect(W // 2 - 147 + (i % 7) * 42, 196 + (i // 7) * 42, 40, 40)) for i in range(42)]
+        if gtype == G_CHECKERS:
+            return [(i, pygame.Rect(W // 2 - 136 + (i % 8) * 34, 192 + (i // 8) * 34, 34, 34)) for i in range(64)]
+        return [(i, pygame.Rect(W // 2 - 190 + (212 if i >= 36 else 0) + (i % 36 % 6) * 28, 230 + (i % 36 // 6) * 28, 26, 26))
+                for i in range(72)]
 
     def swatches(self):
-        return [(c, pygame.Rect(W - 250 + c * 26, H - 64, 22, 22)) for c in range(9)]
+        return [(c, pygame.Rect(W - 456 + c * 26, H - 64, 22, 22)) for c in range(17)]
+
+    def game_click(self, pos):
+        t = self.panel[1]
+        tb = bytes([tile(*t)])
+        gtype, status, xid, oid, cells = self.games.get(t, (G_TTT, 0, 0, 0, [0] * 9))
+        for g, rect in self.game_buttons():
+            if rect.collidepoint(pos):
+                self.pick = None
+                self.net.send(C_GAME, tb + bytes([GAME_NEW, g]))
+                return True
+        for i, rect in self.game_cells(gtype):
+            if not rect.collidepoint(pos):
+                continue
+            if gtype == G_TTT:
+                self.net.send(C_GAME, tb + bytes([i]))
+            elif gtype == G_FOUR:
+                self.net.send(C_GAME, tb + bytes([i % 7]))
+            elif gtype == G_SHIPS:
+                if (status == 0) == (i >= 36):           # X fires at the right-hand waters, O at the left
+                    self.net.send(C_GAME, tb + bytes([i % 36]))
+            elif self.pick is None or i == self.pick:
+                self.pick = None if i == self.pick else i
+            else:
+                self.net.send(C_GAME, tb + bytes([self.pick, i]))
+                self.pick = i if abs(i // 8 - self.pick // 8) == 2 else None    # keep the piece for a double jump
+            return True
+        return False
 
     def panel_click(self, pos):
         send = self.net.send
@@ -532,49 +789,93 @@ class Game:
                     self.net.look = (self.net.look & ~(mask << shift)) | (v << shift)
             if self.BUTTON.collidepoint(pos):
                 keep = False
-                send(C_LOOK, bytes([self.net.look >> 8, self.net.look & 255]))
-                save_look(self.net.name, self.net.look)
+                send(C_LOOK, self.net.look.to_bytes(3, "big"))
+                save_json(f"look_{self.net.name}.json", {"look": self.net.look})
         elif isinstance(self.panel, tuple):
-            t = self.panel[1]
-            for i, rect in enumerate(self.game_cells()):
-                if rect.collidepoint(pos):
-                    send(C_GAME, bytes([tile(*t), i]))
-                    keep = True
-            if self.BUTTON.collidepoint(pos):
-                send(C_GAME, bytes([tile(*t), 9]))
-                keep = True
+            keep = self.game_click(pos)
         if not keep:
             self.panel = None
 
     # --- input ----------------------------------------------------------
+    def walk_to(self, t):
+        """Start moving at once; the server's confirmation catches up later."""
+        me, now = self.users.get(self.me), time.time()
+        if not me or now - self.last_walk < 0.5:
+            return
+        cur = me.tile(now)
+        path = self.room.find_path(cur, t)
+        if not path:
+            return
+        self.last_walk = self.walk_sent = now
+        me.pos, me.path, me.start, me.emote = cur, path, now, 0
+        self.walks.append(t)
+        self.net.send(C_WALK, bytes([tile(*t)]))
+
+    def right_click(self, t):
+        r, tb, items = self.room, bytes([tile(*t)]), self.room.furni.get(t)
+        if self.sel == T_ROTATE:
+            self.build(C_ROTATE, tb, "rotate", [(C_ROTATE, tb)] * 3)
+        elif self.sel == T_WALL:
+            self.build(C_WALL, tb, "wall", [(C_WALL, tb)])
+        elif self.sel == T_PAINT:
+            self.build(C_PAINT, tb + bytes([self.paint]), "paint", [(C_PAINT, tb + bytes([r.paint.get(t, 0)]))])
+        elif self.sel in (T_DOOR, T_PORTAL):
+            if t in r.doors:
+                self.build(C_DOOR, tb + bytes([NO_ROOM]), "remove door", [(C_DOOR, tb + bytes([r.doors[t]]))])
+            elif t in r.portals:
+                addr, name = r.portals[t]
+                self.build(C_DOOR, tb + bytes([NO_ROOM]), "remove world door", [(C_PORTAL, tb + addr + name.encode())])
+            elif self.sel == T_DOOR and self.door_to in self.roomlist:
+                self.build(C_DOOR, tb + bytes([self.door_to]), "door", [(C_DOOR, tb + bytes([NO_ROOM]))])
+            elif self.sel == T_PORTAL and self.portal_to:
+                self.build(C_PORTAL, tb + self.portal_to[0] + self.portal_to[1].encode(), "world door", [(C_DOOR, tb + bytes([NO_ROOM]))])
+            else:
+                self.say("Choose where it leads first: /door <room>  or  /portal <address> [room]")
+        elif items and not r.can_stack(t, self.sel):
+            self.build(C_PICKUP, tb, f"pick up {FURNI[itype(items[-1])][0]}", [(C_PLACE, bytes([items[-1], tile(*t)]))])
+        else:
+            b = item(self.sel)
+            self.build(C_PLACE, bytes([b, tile(*t)]), f"place {FURNI[self.sel][0]}", [(C_PICKUP, tb)],
+                       lambda: bool(r.furni.get(t)) and r.furni[t][-1] == b)
+
     def on_event(self, e):
         send = self.net.send
         if e.type == pygame.QUIT:
             self.running = False
         elif e.type == pygame.KEYDOWN:
-            keys = {pygame.K_F1: "rooms", pygame.K_F2: "look", pygame.K_F3: "friends", pygame.K_F4: "build"}
-            if e.mod & pygame.KMOD_CTRL:     # Ctrl+1..4 work where F-keys are taken by the system
-                keys = {pygame.K_1: "rooms", pygame.K_2: "look", pygame.K_3: "friends", pygame.K_4: "build"}
-                if e.key in keys and e.key not in self.held:
-                    self.held.add(e.key)
-                    self.open_panel(keys[e.key])
+            if e.mod & pygame.KMOD_CTRL:     # Ctrl+1..5 work where F-keys are taken by the system
+                ctrl = {pygame.K_1: "rooms", pygame.K_2: "look", pygame.K_3: "friends", pygame.K_4: "build", pygame.K_5: "chat"}
+                if e.key in self.held:
+                    return
+                self.held.add(e.key)
+                if e.key in ctrl:
+                    self.open_panel(ctrl[e.key])
+                elif e.key == pygame.K_z:
+                    self.undo_last()
+                elif e.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
+                    self.set_zoom(min(3, self.settings["zoom"] + 0.5))
+                elif e.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                    self.set_zoom(max(1, self.settings["zoom"] - 0.5))
             elif e.key == pygame.K_RETURN:
                 line = self.text.strip()
                 self.text = ""
                 if line.startswith("/"):
                     self.command(line)
+                elif line in PHRASES:
+                    send(C_CHAT, bytes([PHRASES.index(line) + 1]))     # one byte on the air
                 elif line:
                     send(C_CHAT, line.encode()[:MAX_CHAT])
             elif e.key == pygame.K_BACKSPACE:
                 self.text = self.text[:-1]
             elif e.key == pygame.K_TAB:
                 self.sel = (self.sel + 1) % len(TOOLS)
-            elif e.key in keys:
+            elif e.key in self.keymap or e.key == pygame.K_F11:
                 if e.key not in self.held:   # key repeat must not flip the panel open and shut
                     self.held.add(e.key)
-                    self.open_panel(keys[e.key])
-            elif e.key == pygame.K_F5:
-                self.net.reconnect()
+                    if e.key == pygame.K_F11:
+                        pygame.display.toggle_fullscreen()
+                    else:
+                        self.open_panel(self.keymap[e.key])
             elif e.key == pygame.K_ESCAPE:
                 self.text, self.panel = "", None
             elif e.unicode and e.unicode.isprintable() and len(self.text.encode()) < MAX_CHAT:
@@ -582,7 +883,11 @@ class Game:
         elif e.type == pygame.KEYUP:
             self.held.discard(e.key)
         elif e.type == pygame.MOUSEWHEEL:
-            if not self.panel:
+            if self.panel == "chat":
+                self.scroll = max(0, min(max(0, len(self.history) - 18), self.scroll + e.y * 3))
+            elif pygame.key.get_mods() & pygame.KMOD_CTRL:
+                self.set_zoom(max(1, min(3, self.settings["zoom"] + 0.5 * e.y)))
+            elif not self.panel:
                 self.sel = (self.sel - e.y) % len(TOOLS)
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button > 3:
             pass                             # wheel "buttons": handled as MOUSEWHEEL above
@@ -603,37 +908,19 @@ class Game:
             t = self.to_tile(*e.pos)
             if not self.room.inside(*t):
                 return
-            tb, items = bytes([tile(*t)]), self.room.furni.get(t)
             if e.button == 1:
                 base = self.room.base(t)
                 if base == F_GAME:
-                    self.panel = ("game", t)
-                    send(C_GAME, tb + bytes([255]))
+                    self.panel, self.pick = ("game", t), None
+                    send(C_GAME, bytes([tile(*t), GAME_QUERY]))
                 elif base == F_JUKEBOX:
                     send(C_JUKE)
-                elif time.time() - self.last_walk > 0.5 and self.room.walkable(*t):
-                    self.last_walk = time.time()
-                    send(C_WALK, tb)
-            elif e.button == 2 or (e.button == 3 and self.sel == T_ROTATE):
-                send(C_ROTATE, tb)
-            elif e.button == 3 and self.sel == T_WALL:
-                send(C_WALL, tb)
-            elif e.button == 3 and self.sel == T_PAINT:
-                send(C_PAINT, tb + bytes([self.paint]))
-            elif e.button == 3 and self.sel in (T_DOOR, T_PORTAL):
-                if t in self.room.doors or t in self.room.portals:
-                    send(C_DOOR, tb + bytes([NO_ROOM]))
-                elif self.sel == T_DOOR and self.door_to in self.roomlist:
-                    send(C_DOOR, tb + bytes([self.door_to]))
-                elif self.sel == T_PORTAL and self.portal_to:
-                    send(C_PORTAL, tb + self.portal_to[0] + self.portal_to[1].encode())
-                else:
-                    self.say("Choose where it leads first: /door <room>  or  /portal <address> [room]")
+                elif self.room.walkable(*t):
+                    self.walk_to(t)
+            elif e.button == 2:
+                self.build(C_ROTATE, bytes([tile(*t)]), "rotate", [(C_ROTATE, bytes([tile(*t)]))] * 3)
             elif e.button == 3:
-                if items and not self.room.can_stack(t, self.sel):
-                    send(C_PICKUP, tb)
-                else:
-                    send(C_PLACE, bytes([item(self.sel), tile(*t)]))
+                self.right_click(t)
 
     # --- drawing primitives (all in screen space) -----------------------
     def diamond(self, sx, sy, color, inset=0, border=None):
@@ -648,7 +935,9 @@ class Game:
         s = self.screen
         pygame.draw.polygon(s, shade(color, 0.6), [(sx - w, sy), (sx, sy + h), (sx, sy + h - height), (sx - w, sy - height)])
         pygame.draw.polygon(s, shade(color, 0.8), [(sx + w, sy), (sx, sy + h), (sx, sy + h - height), (sx + w, sy - height)])
-        pygame.draw.polygon(s, color, [(sx, sy - h - height), (sx + w, sy - height), (sx, sy + h - height), (sx - w, sy - height)])
+        top = [(sx, sy - h - height), (sx + w, sy - height), (sx, sy + h - height), (sx - w, sy - height)]
+        pygame.draw.polygon(s, color, top)
+        pygame.draw.lines(s, shade(color, 1.18), False, [top[3], top[0], top[1]], 1)    # lit back edge
 
     def side(self, sx, sy, edge, inset, z0, z1, color):
         """Upright panel along one tile edge: 0 NW, 1 NE, 2 SE, 3 SW."""
@@ -674,30 +963,45 @@ class Game:
         if rot >= 2:
             back()
 
+    def draw_flat(self, sx, sy, b, now):
+        if itype(b) == 4:
+            c1, c2 = RUGS[irot(b)]
+            self.diamond(sx, sy, c1, 3)
+            self.diamond(sx, sy, c2, 9)
+        else:           # disco tile
+            self.diamond(sx, sy, (30, 30, 40), 1)
+            self.diamond(sx, sy, CLOTH[(int(now * 3) + int(sx) // 32 + int(sy) // 16) % 16], 4)
+
     def draw_item(self, sx, sy, b, now):
         s, t, rot = self.screen, itype(b), irot(b)
-        if t == 0:      # chair
+        if t in FLAT:
+            self.draw_flat(sx, sy, b, now)
+        elif t == 0:      # chair
             self.seat(sx, sy, rot, 9, 10, 30, (190, 120, 70))
         elif t == 11:   # stool
             self.box(sx, sy, 12, (200, 90, 80), 11)
         elif t == 5:    # sofa
             self.seat(sx, sy, rot, 3, 12, 30, (90, 110, 200))
+        elif t == 21:   # bench
+            self.seat(sx, sy, rot, 4, 9, 22, (160, 120, 80))
+        elif t == 22:   # beanbag
+            pygame.draw.ellipse(s, (150, 70, 160), (sx - 20, sy - 16, 40, 24))
+            pygame.draw.ellipse(s, (185, 100, 195), (sx - 14, sy - 20, 28, 16))
         elif t == 7:    # bed
             self.seat(sx, sy, rot, 2, 9, 24, (150, 100, 70))
             self.diamond(sx, sy - 10, (230, 232, 245), 5)
             self.diamond(sx, sy - 10, (110, 150, 220), 10)
-        elif t == 1:    # table
-            pygame.draw.line(s, (120, 90, 60), (sx, sy + 8), (sx, sy - 14), 4)
-            self.box(sx, sy - 16, 4, (200, 170, 120), 2)
-        elif t == 13:   # game table
-            pygame.draw.line(s, (60, 60, 70), (sx, sy + 8), (sx, sy - 14), 4)
-            self.box(sx, sy - 16, 4, (70, 150, 110), 3)
-            cy = sy - 20
-            L, T, R, B = (sx - 26, cy), (sx, cy - 13), (sx + 26, cy), (sx, cy + 13)
-            mix = lambda p, q, k: (p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k)
-            for k in (1 / 3, 2 / 3):
-                pygame.draw.line(s, (230, 240, 230), mix(L, T, k), mix(B, R, k), 1)
-                pygame.draw.line(s, (230, 240, 230), mix(L, B, k), mix(T, R, k), 1)
+        elif t in (1, 13, 23):   # table, game table, desk
+            leg, top = {1: ((120, 90, 60), (200, 170, 120)), 13: ((60, 60, 70), (70, 150, 110)), 23: ((70, 70, 80), (150, 160, 175))}[t]
+            pygame.draw.line(s, leg, (sx, sy + 8), (sx, sy - 14), 4)
+            self.box(sx, sy - 16, 4, top, 2 if t != 13 else 3)
+            if t == 13:
+                cy = sy - 20
+                L, T, R, B = (sx - 26, cy), (sx, cy - 13), (sx + 26, cy), (sx, cy + 13)
+                mix = lambda p, q, k: (p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k)
+                for k in (1 / 3, 2 / 3):
+                    pygame.draw.line(s, (230, 240, 230), mix(L, T, k), mix(B, R, k), 1)
+                    pygame.draw.line(s, (230, 240, 230), mix(L, B, k), mix(T, R, k), 1)
         elif t == 12:   # counter
             self.box(sx, sy, 26, (150, 105, 70), 2)
             self.diamond(sx, sy - 26, (225, 215, 200), 3)
@@ -711,10 +1015,32 @@ class Game:
                 for row in range(3):
                     for k in range(5):
                         self.decal(sx, sy, 4, rot, 0.1 + k * 0.16, 0.23 + k * 0.16, 6 + row * 15, 17 + row * 15, CLOTH[(row * 5 + k * 3) % 16])
+        elif t == 17:   # fridge
+            self.box(sx, sy, 50, (225, 230, 235), 6)
+            if rot < 2:
+                self.decal(sx, sy, 6, rot, 0.05, 0.95, 30, 31, (150, 155, 160))
+                self.decal(sx, sy, 6, rot, 0.75, 0.82, 34, 44, (120, 125, 130))
+        elif t == 18:   # piano
+            self.box(sx, sy, 26, (35, 30, 35), 3)
+            if rot < 2:
+                self.decal(sx, sy, 3, rot, 0.06, 0.94, 14, 20, (240, 240, 235))
+                for k in range(7):
+                    self.decal(sx, sy, 3, rot, 0.1 + k * 0.12, 0.15 + k * 0.12, 17, 20, (30, 30, 30))
+        elif t == 20:   # fireplace
+            self.box(sx, sy, 40, (150, 80, 65), 4)
+            if rot < 2:
+                self.decal(sx, sy, 4, rot, 0.2, 0.8, 2, 24, (30, 20, 20))
+                self.decal(sx, sy, 4, rot, 0.3, 0.7, 2, 12 + int(now * 9) % 5, (250, 150, 40))
+                self.decal(sx, sy, 4, rot, 0.4, 0.6, 2, 7 + int(now * 13) % 4, (255, 230, 120))
         elif t == 9:    # tv
             self.box(sx, sy, 24, (45, 45, 55), 8)
             if rot < 2:
                 self.decal(sx, sy, 8, rot, 0.12, 0.88, 5, 21, HAIR[2 + int(now * 2) % 6])
+        elif t == 24:   # computer
+            self.box(sx, sy, 4, (120, 125, 135), 9)
+            self.box(sx, sy - 6, 14, (60, 62, 72), 11)
+            if rot < 2:
+                self.decal(sx, sy - 6, 11, rot, 0.1, 0.9, 2, 12, (90, 220, 150) if int(now * 2) % 2 else (70, 190, 130))
         elif t == 14:   # arcade
             self.box(sx, sy, 46, (70, 60, 170), 6)
             if rot < 2:
@@ -727,6 +1053,35 @@ class Game:
             if on:
                 n = self.small.render("~", True, (255, 240, 160))
                 s.blit(n, (sx + 10 + int(now * 20) % 12, sy - 62 - int(now * 20) % 12))
+        elif t == 29:   # radio
+            self.box(sx, sy, 10, (130, 80, 50), 10)
+            pygame.draw.line(s, (200, 200, 210), (sx + 6, sy - 10), (sx + 14, sy - 26), 1)
+        elif t == 19:   # fish tank
+            self.box(sx, sy, 14, (120, 190, 230), 9)
+            pygame.draw.circle(s, (250, 140, 40), (sx - 8 + int(now * 6) % 16, sy - 6), 2)
+        elif t == 25:   # fence
+            self.side(sx, sy, rot, 1, 0, 22, (200, 170, 120))
+            self.side(sx, sy, rot, 1, 8, 11, (150, 120, 80))
+            self.side(sx, sy, rot, 1, 16, 19, (150, 120, 80))
+        elif t == 26:   # tree
+            self.box(sx, sy, 24, (110, 75, 45), 13)
+            for dx, dy, r in ((0, -52, 17), (-13, -38, 14), (13, -38, 14), (0, -30, 14)):
+                pygame.draw.circle(s, (40, 130 + dy // 2, 60), (sx + dx, sy + dy), r)
+        elif t == 27:   # fountain
+            self.box(sx, sy, 10, (150, 155, 165), 3)
+            self.diamond(sx, sy - 10, (90, 170, 230), 7)
+            for k in range(3):
+                ph = (now * 1.5 + k / 3) % 1
+                pygame.draw.circle(s, (200, 235, 255), (sx + int((k - 1) * 9 * ph), sy - 12 - int(26 * math.sin(ph * math.pi))), 2)
+        elif t == 28:   # statue
+            self.box(sx, sy, 12, (140, 140, 150), 8)
+            pygame.draw.rect(s, (190, 190, 200), (sx - 5, sy - 34, 10, 22), border_radius=3)
+            pygame.draw.circle(s, (200, 200, 210), (sx, sy - 40), 6)
+        elif t == 30:   # teddy
+            pygame.draw.circle(s, (170, 115, 70), (sx, sy - 6), 8)
+            pygame.draw.circle(s, (185, 130, 85), (sx, sy - 17), 6)
+            for dx in (-5, 5):
+                pygame.draw.circle(s, (170, 115, 70), (sx + dx, sy - 22), 3)
         elif t == 2:    # plant
             self.box(sx, sy, 12, (180, 90, 60), 10)
             for dx, dy, r in ((0, -30, 13), (-9, -22, 9), (9, -22, 9)):
@@ -746,26 +1101,28 @@ class Game:
             pygame.draw.circle(s, (255, 200, 70), (sx, sy - 19 - f), 4)
             pygame.draw.circle(s, (255, 245, 190), (sx, sy - 18 - f), 2)
 
-    def draw_avatar(self, sx, sy, look, now, moving=False, sit=False, emote=0, since=0.0, name=None, me=False):
+    def draw_avatar(self, sx, sy, look, now, moving=False, sit=False, emote=0, since=0.0, seed=0):
         s = self.screen
         sx, sy = int(sx), int(sy) - (8 if sit else 0)
         skin, hair = SKIN[look & 7], HAIR[(look >> 3) & 7]
-        shirt, pants, style = CLOTH[(look >> 6) & 15], CLOTH[(look >> 10) & 15], (look >> 14) & 3
+        shirt, pants = CLOTH[(look >> 6) & 15], CLOTH[(look >> 10) & 15]
+        style, extra = (look >> 14) & 7, (look >> 17) & 7
         age = now - since
         if emote == E_WAVE and age > 2.5 or emote == E_JUMP and age > 0.6:
             emote = 0
-        pygame.draw.ellipse(s, (0, 0, 0), (sx - 11, sy - 4, 22, 9))
-        bob = int(abs((now * 6) % 2 - 1) * 3) if moving else 0
+        s.blit(self.shadow, (sx - 11, sy - 4))
+        bob = int(abs((now * 6) % 2 - 1) * 3) if moving else int((now * 0.8 + seed * 0.37) % 2 < 1)   # walking bounce / breathing
         if emote == E_DANCE:
             bob, sx = int(abs((now * 5) % 2 - 1) * 5), sx + (2 if int(now * 5) % 2 else -2)
         elif emote == E_JUMP:
             bob = int(math.sin(age / 0.6 * math.pi) * 22)
         leg = 6 if sit else 14
         swing = 3 if moving and int(now * 6) % 2 else 0
-        pygame.draw.rect(s, pants, (sx - 6, sy - leg - bob + swing, 5, leg - swing))
-        pygame.draw.rect(s, pants, (sx + 1, sy - leg - bob, 5, leg))
+        feet = bob if moving or emote in (E_DANCE, E_JUMP) else 0
+        pygame.draw.rect(s, pants, (sx - 6, sy - leg - feet + swing, 5, leg - swing))
+        pygame.draw.rect(s, pants, (sx + 1, sy - leg - feet, 5, leg))
         top = sy - leg - bob
-        pygame.draw.rect(s, shirt, (sx - 8, top - 16, 16, 17), border_radius=3)
+        pygame.draw.rect(s, shirt, (sx - 8, top - 16, 16, 17 + (bob - feet)), border_radius=3)
         beat = int(now * 5) % 2
         left_up = emote == E_DANCE and beat
         right_up = emote == E_WAVE or (emote == E_DANCE and not beat)
@@ -775,23 +1132,54 @@ class Game:
             pygame.draw.rect(s, skin, (sx + 8 + wig, top - 28, 3, 13))
         else:
             pygame.draw.rect(s, skin, (sx + 8, top - 14, 3, 11))
+        if extra == 7:      # scarf
+            pygame.draw.rect(s, pants, (sx - 8, top - 17, 16, 4), border_radius=2)
+            pygame.draw.rect(s, pants, (sx + 3, top - 15, 4, 9))
+        if style == 5:      # afro sits behind the head
+            pygame.draw.circle(s, hair, (sx, top - 26), 13)
         pygame.draw.circle(s, skin, (sx, top - 23), 9)
         if style == 0:
             pygame.draw.rect(s, hair, (sx - 9, top - 33, 18, 7), border_radius=4)
-        elif style == 1:
+        elif style in (1, 6):       # long, bob
             pygame.draw.rect(s, hair, (sx - 10, top - 33, 20, 8), border_radius=4)
-            pygame.draw.rect(s, hair, (sx - 11, top - 29, 4, 15))
-            pygame.draw.rect(s, hair, (sx + 7, top - 29, 4, 15))
+            drop = 15 if style == 1 else 9
+            pygame.draw.rect(s, hair, (sx - 11, top - 29, 4, drop))
+            pygame.draw.rect(s, hair, (sx + 7, top - 29, 4, drop))
         elif style == 2:
             pygame.draw.rect(s, hair, (sx - 2, top - 39, 5, 12), border_radius=2)
-        else:
+        elif style == 3:
             pygame.draw.rect(s, shirt, (sx - 9, top - 34, 18, 9), border_radius=4)
             pygame.draw.circle(s, (245, 245, 245), (sx, top - 36), 3)
-        pygame.draw.circle(s, (20, 20, 20), (sx - 3, top - 23), 1)
-        pygame.draw.circle(s, (20, 20, 20), (sx + 4, top - 23), 1)
-        if name:
-            label = self.small.render(name, True, (255, 255, 160) if me else (230, 230, 240))
-            s.blit(label, (sx - label.get_width() // 2, sy + 6))
+        elif style == 4:            # ponytail
+            pygame.draw.rect(s, hair, (sx - 9, top - 33, 18, 7), border_radius=4)
+            pygame.draw.rect(s, hair, (sx - 14, top - 30, 5, 14), border_radius=2)
+        elif style == 7:            # spiky
+            for dx in (-7, -2, 3):
+                pygame.draw.polygon(s, hair, [(sx + dx, top - 30), (sx + dx + 3, top - 40), (sx + dx + 6, top - 30)])
+        if (now + seed * 0.7) % 4.2 < 0.14:                     # blink
+            pygame.draw.line(s, (20, 20, 20), (sx - 4, top - 23), (sx - 2, top - 23))
+            pygame.draw.line(s, (20, 20, 20), (sx + 3, top - 23), (sx + 5, top - 23))
+        else:
+            pygame.draw.circle(s, (20, 20, 20), (sx - 3, top - 23), 1)
+            pygame.draw.circle(s, (20, 20, 20), (sx + 4, top - 23), 1)
+        if extra == 1:
+            pygame.draw.rect(s, (40, 40, 50), (sx - 6, top - 26, 5, 5), 1)
+            pygame.draw.rect(s, (40, 40, 50), (sx + 1, top - 26, 5, 5), 1)
+        elif extra == 2:
+            pygame.draw.rect(s, (15, 15, 20), (sx - 7, top - 26, 14, 4), border_radius=2)
+        elif extra == 3:
+            pygame.draw.arc(s, (40, 40, 50), (sx - 10, top - 35, 20, 20), 0, math.pi, 2)
+            pygame.draw.rect(s, (40, 40, 50), (sx - 11, top - 27, 4, 7))
+            pygame.draw.rect(s, (40, 40, 50), (sx + 7, top - 27, 4, 7))
+        elif extra == 4:
+            pygame.draw.rect(s, pants, (sx - 9, top - 34, 18, 6), border_radius=3)
+            pygame.draw.rect(s, pants, (sx + 2, top - 30, 12, 3))
+        elif extra == 5:
+            pygame.draw.polygon(s, (250, 210, 60), [(sx - 7, top - 31), (sx - 7, top - 39), (sx - 3, top - 35), (sx, top - 40),
+                                                    (sx + 3, top - 35), (sx + 7, top - 39), (sx + 7, top - 31)])
+        elif extra == 6:
+            pygame.draw.polygon(s, (255, 110, 170), [(sx, top - 33), (sx - 7, top - 38), (sx - 7, top - 29)])
+            pygame.draw.polygon(s, (255, 110, 170), [(sx, top - 33), (sx + 7, top - 38), (sx + 7, top - 29)])
 
     def frame_panel(self, title, height=480):
         s = self.screen
@@ -799,10 +1187,10 @@ class Game:
         pygame.draw.rect(s, (255, 150, 210), (W // 2 - 210, 90, 420, height), 2, border_radius=10)
         s.blit(self.font.render(title, True, (255, 150, 210)), (W // 2 - 190, 106))
 
-    def button(self, rect, text):
+    def button(self, rect, text, on=False, font=None):
         hot = rect.collidepoint(pygame.mouse.get_pos())
-        pygame.draw.rect(self.screen, (110, 80, 160) if hot else (70, 56, 110), rect, border_radius=6)
-        t = self.font.render(text, True, (240, 240, 255))
+        pygame.draw.rect(self.screen, (255, 150, 210) if on else (110, 80, 160) if hot else (70, 56, 110), rect, border_radius=6)
+        t = (font or self.font).render(text, True, (30, 20, 40) if on else (240, 240, 255))
         self.screen.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
 
     def row(self, rect, text, right="", colour=(230, 230, 240)):
@@ -812,6 +1200,55 @@ class Game:
         s.blit(self.font.render(text, True, colour), (rect.x + 8, rect.y + 5))
         n = self.font.render(right, True, (150, 220, 200))
         s.blit(n, (rect.right - n.get_width() - 8, rect.y + 5))
+
+    def draw_game(self):
+        s = self.screen
+        gtype, status, xid, oid, cells = self.games.get(self.panel[1], (G_TTT, 0, 0, 0, [0] * 9))
+        self.frame_panel(GAMES[gtype][0].capitalize(), 440)
+        who = lambda uid: self.users[uid].name if uid in self.users else ("open seat" if uid == 0 else "someone")
+        msg = [f"X to move ({who(xid)})", f"O to move ({who(oid)})", f"X wins - {who(xid)}!", f"O wins - {who(oid)}!", "Draw."][status]
+        s.blit(self.font.render(msg, True, (240, 240, 255)), (W // 2 - 190, 134))
+        s.blit(self.small.render(f"X (pink): {who(xid)}     O (teal): {who(oid)}", True, (170, 170, 190)), (W // 2 - 190, 156))
+        X, O = (255, 150, 210), (150, 220, 200)
+        squares = self.game_cells(gtype)
+        if gtype == G_CHECKERS:
+            board = [0] * 64
+            for j, i in enumerate(DARK):
+                board[i] = cells[j]
+            for i, rect in squares:
+                pygame.draw.rect(s, (70, 56, 110) if (i // 8 + i % 8) % 2 else (150, 135, 175), rect)
+                if i == self.pick:
+                    pygame.draw.rect(s, (255, 240, 150), rect, 3)
+                if board[i]:
+                    pygame.draw.circle(s, X if board[i] in (1, 3) else O, rect.center, 13)
+                    if board[i] > 2:
+                        pygame.draw.circle(s, (40, 30, 60), rect.center, 6, 3)
+            s.blit(self.small.render("X moves up the board. Click a piece, then where it goes.", True, (170, 170, 190)), (W // 2 - 190, 468))
+        elif gtype == G_SHIPS:
+            for label, x in ((f"{who(xid)}'s waters (O fires here)", W // 2 - 190), (f"{who(oid)}'s waters (X fires here)", W // 2 + 22)):
+                s.blit(self.small.render(label, True, (170, 170, 190)), (x, 210))
+            for i, rect in squares:
+                pygame.draw.rect(s, (50, 80, 130), rect, border_radius=3)
+                if cells[i] == 1:
+                    pygame.draw.circle(s, (200, 215, 235), rect.center, 3)
+                elif cells[i] == 2:
+                    pygame.draw.rect(s, (230, 80, 70), rect.inflate(-6, -6), border_radius=3)
+                elif cells[i] == 3:
+                    pygame.draw.rect(s, (150, 150, 160), rect.inflate(-6, -6), border_radius=3)
+            s.blit(self.small.render("Each side hides ships of 3, 2 and 2 squares. Red = hit, dot = miss.", True, (170, 170, 190)), (W // 2 - 190, 420))
+        else:
+            for i, rect in squares:
+                pygame.draw.rect(s, (70, 56, 110), rect, border_radius=6)
+                if gtype == G_FOUR:
+                    pygame.draw.circle(s, X if cells[i] == 1 else O if cells[i] == 2 else (40, 32, 64), rect.center, 15)
+                elif cells[i] == 1:
+                    m = rect.inflate(-24, -24)
+                    pygame.draw.line(s, X, m.topleft, m.bottomright, 5)
+                    pygame.draw.line(s, X, m.topright, m.bottomleft, 5)
+                elif cells[i] == 2:
+                    pygame.draw.circle(s, O, rect.center, 19, 5)
+        for g, rect in self.game_buttons():
+            self.button(rect, GAMES[g][0], g == gtype, self.small)
 
     def draw_panel(self, now):
         s = self.screen
@@ -831,156 +1268,221 @@ class Game:
                 where = self.roomlist.get(rid, ("?",))[0] if status == 1 else ""
                 info = {0: "offline", 1: f"in {where}", 2: "request sent", 3: "wants to be friends - click to accept"}[status]
                 self.row(rect, name, info, (160, 255, 190) if status == 1 else (255, 230, 140) if status == 3 else (170, 170, 190))
+        elif self.panel == "chat":
+            self.frame_panel("Chat log - scroll with the mouse wheel")
+            lines = self.history[max(0, len(self.history) - 18 - self.scroll):len(self.history) - self.scroll]
+            for i, (ts, text, colour) in enumerate(lines):
+                s.blit(self.small.render(time.strftime("%H:%M", time.localtime(ts)), True, (140, 140, 165)), (W // 2 - 196, 140 + i * 23))
+                s.blit(self.small.render(text[:64], True, colour), (W // 2 - 160, 140 + i * 23))
+            if not self.history:
+                s.blit(self.font.render("Nothing said yet.", True, (200, 200, 220)), (W // 2 - 190, 146))
         elif self.panel == "build":
-            self.frame_panel("Build menu - pick what right-click does", 330)
+            self.frame_panel("Build menu - pick what right-click does", 390)
             for i, rect in self.tool_rows():
-                pygame.draw.rect(s, (255, 150, 210) if i == self.sel else (70, 56, 110), rect, border_radius=6)
-                t = self.small.render(TOOLS[i], True, (30, 20, 40) if i == self.sel else (240, 240, 255))
-                s.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
+                self.button(rect, TOOLS[i], i == self.sel, self.small)
+            s.blit(self.small.render("Ctrl+Z undoes your last step.  /template <kind> <name> makes a ready-made room.", True, (170, 170, 190)), (W // 2 - 200, 452))
         elif self.panel == "look":
-            self.frame_panel("Your avatar", 360)
+            self.frame_panel("Your avatar", 430)
             look = self.net.look
             self.draw_avatar(W // 2 - 130, 300, look, now)
-            self.draw_avatar(W // 2 - 130, 380, look, now, emote=E_DANCE)
-            for (label, shift, bits, palette), left, right in self.look_rows():
+            self.draw_avatar(W // 2 - 130, 390, look, now, emote=E_DANCE)
+            for (label, shift, bits, options), left, right in self.look_rows():
                 v = (look >> shift) & ((1 << bits) - 1)
                 self.button(left, "<")
                 self.button(right, ">")
                 s.blit(self.small.render(label, True, (200, 200, 220)), (left.right + 10, left.y - 2))
-                if palette:
-                    pygame.draw.rect(s, palette[v], (left.right + 10, left.y + 12, 100, 14), border_radius=4)
+                if isinstance(options[0], tuple):
+                    pygame.draw.rect(s, options[v], (left.right + 10, left.y + 12, 100, 14), border_radius=4)
                 else:
-                    s.blit(self.font.render(HAIR_STYLES[v], True, (240, 240, 255)), (left.right + 10, left.y + 12))
+                    s.blit(self.font.render(options[v], True, (240, 240, 255)), (left.right + 10, left.y + 12))
             self.button(self.BUTTON, "Done")
         elif isinstance(self.panel, tuple):
-            self.frame_panel("Tic-tac-toe", 360)
-            board, status, xid, oid = self.games.get(self.panel[1], ([0] * 9, 0, 0, 0))
-            who = lambda uid: self.users[uid].name if uid in self.users else ("open seat" if uid == 0 else "someone")
-            msg = [f"X to move ({who(xid)})", f"O to move ({who(oid)})", f"X wins - {who(xid)}!", f"O wins - {who(oid)}!", "Draw."][status]
-            s.blit(self.font.render(msg, True, (240, 240, 255)), (W // 2 - 190, 140))
-            s.blit(self.small.render(f"X: {who(xid)}    O: {who(oid)}", True, (170, 170, 190)), (W // 2 - 190, 162))
-            for i, rect in enumerate(self.game_cells()):
-                pygame.draw.rect(s, (70, 56, 110), rect, border_radius=6)
-                if board[i] == 1:
-                    m = rect.inflate(-24, -24)
-                    pygame.draw.line(s, (255, 150, 210), m.topleft, m.bottomright, 5)
-                    pygame.draw.line(s, (255, 150, 210), m.topright, m.bottomleft, 5)
-                elif board[i] == 2:
-                    pygame.draw.circle(s, (150, 220, 200), rect.center, 19, 5)
-            self.button(self.BUTTON, "New game")
+            self.draw_game()
+
+    def light(self):
+        """(tint colour with alpha, or None) for the time of day on this computer's clock."""
+        mode = self.settings["light"]
+        if mode == "auto":
+            hour = time.localtime().tm_hour
+            mode = "night" if hour >= 21 or hour < 5 else "dusk" if hour >= 18 or hour < 7 else "day"
+        return {"night": (12, 16, 60, 105), "dusk": (255, 130, 50, 30)}.get(mode)
+
+    def draw_preview(self, hover, now):
+        """A see-through copy of what a right-click would do here."""
+        r = self.room
+        if self.panel or not r.inside(*hover) or hover in r.doors or hover in r.portals:
+            return
+        sx, sy = self.to_screen(*hover)
+        items = r.furni.get(hover)
+        g = self.ghost
+        g.fill((0, 0, 0, 0))
+        real, self.screen = self.screen, g
+        if self.sel < len(FURNI) and hover not in r.walls and (not items or r.can_stack(hover, self.sel)):
+            lift = SURFACE_H.get(itype(items[0]), 0) if items else 0
+            self.draw_item(80, 140 - lift, item(self.sel), now)
+        elif self.sel == T_WALL and not items and hover not in r.walls:
+            self.box(80, 140, 60, shade(WALLS[(r.style >> 3) & 7], 1.25), 0)
+        elif self.sel == T_PAINT and hover not in r.walls and self.paint:
+            self.diamond(80, 140, FLOORS[self.paint - 1])
+        elif self.sel == T_DOOR and not items and hover not in r.walls:
+            self.diamond(80, 140, (90, 200, 170))
+        elif self.sel == T_PORTAL and not items and hover not in r.walls:
+            self.diamond(80, 140, (190, 120, 255))
+        self.screen = real
+        g.set_alpha(150)
+        self.screen.blit(g, (sx - 80, sy - 140))
+
+    def draw_scene(self, now):
+        """The room itself, drawn on the scene surface (before zoom)."""
+        s, r = self.screen, self.room
+        s.fill((24, 18, 40))
+        floor, wall = FLOORS[r.style & 7], WALLS[(r.style >> 3) & 7]
+        for x in range(r.w):
+            a, b = self.to_screen(x - 0.5, -0.5), self.to_screen(x + 0.5, -0.5)
+            pygame.draw.polygon(s, wall, [a, b, (b[0], b[1] - 84), (a[0], a[1] - 84)])
+            pygame.draw.polygon(s, shade(wall, 0.8), [a, b, (b[0], b[1] - 7), (a[0], a[1] - 7)])      # skirting board
+        for y in range(r.h):
+            a, b = self.to_screen(-0.5, y - 0.5), self.to_screen(-0.5, y + 0.5)
+            pygame.draw.polygon(s, shade(wall, 0.75), [a, b, (b[0], b[1] - 84), (a[0], a[1] - 84)])
+            pygame.draw.polygon(s, shade(wall, 0.6), [a, b, (b[0], b[1] - 7), (a[0], a[1] - 7)])
+        hover = self.to_tile(*pygame.mouse.get_pos())
+        lights = []
+        for y in range(r.h):
+            for x in range(r.w):
+                if (x, y) in r.walls:
+                    continue
+                base = FLOORS[r.paint[(x, y)] - 1] if (x, y) in r.paint else floor
+                col = shade(base, 0.93) if (x + y) % 2 else base
+                if (x, y) in r.doors:
+                    col = (90, 200, 170)
+                elif (x, y) in r.portals:
+                    col = (190, 120, 255)
+                sx, sy = self.to_screen(x, y)
+                self.diamond(sx, sy, col, border=shade(base, 0.75))
+                items = r.furni.get((x, y))
+                if items and itype(items[0]) in FLAT:
+                    self.draw_flat(sx, sy, items[0], now)
+                if (x, y) == hover and not self.panel:
+                    pygame.draw.polygon(s, (255, 255, 255), [(sx, sy - TH), (sx + TW, sy), (sx, sy + TH), (sx - TW, sy)], 2)
+        things = [(x + y, 0, ("wall", x, y)) for (x, y) in r.walls]
+        things += [(x + y, 0, ("furni", x, y, v)) for (x, y), v in r.furni.items()]
+        for u in self.users.values():
+            (fx, fy), moving = u.where(now)
+            things.append((fx + fy, 1, ("user", u, fx, fy, moving)))
+        names = []
+        for _, _, th in sorted(things, key=lambda k: (k[0], k[1])):
+            if th[0] == "wall":
+                self.box(*self.to_screen(th[1], th[2]), 60, shade(wall, 1.25), 0)
+            elif th[0] == "furni":
+                sx, sy = self.to_screen(th[1], th[2])
+                for i, b in enumerate(th[3]):
+                    lift = SURFACE_H.get(itype(th[3][0]), 0) if i else 0
+                    if itype(b) not in FLAT:
+                        self.draw_item(sx, sy - lift, b, now)
+                    if itype(b) in GLOW or (itype(b) == F_JUKEBOX and r.track):
+                        lights.append((sx, sy - lift - GLOW.get(itype(b), 24)))
+            else:
+                u, fx, fy, moving = th[1:]
+                sx, sy = self.to_screen(fx, fy)
+                sit = not moving and r.seat(u.pos)
+                self.draw_avatar(sx, sy, u.look, now, moving, sit, u.emote, u.emote_start, u.id)
+                names.append((u.name, sx, sy - (8 if sit else 0) + 6, (255, 255, 160) if u.id == self.me else (230, 230, 240)))
+        if not self.panel:
+            self.draw_preview(hover, now)
+        tint = self.light()
+        if tint:
+            veil = pygame.Surface((W, H), pygame.SRCALPHA)
+            veil.fill(tint)
+            s.blit(veil, (0, 0))
+            if tint[3] > 60:                 # night: lamps, screens and fires light their corner
+                for lx, ly in lights:
+                    s.blit(self.glow, (lx - 75, ly - 75), special_flags=pygame.BLEND_RGB_ADD)
+        for name, sx, sy, colour in names:   # after the lighting, so they stay readable
+            label = self.small.render(name, True, colour)
+            s.blit(label, (int(sx) - label.get_width() // 2, int(sy)))
+        # door signs: all of them in a small room, only the one you point at when there are many
+        crowded = len(r.doors) + len(r.portals) > 4
+        signs = [((x, y), f"> {self.roomlist.get(t, ('?',))[0]}", (20, 60, 50)) for (x, y), t in r.doors.items()]
+        signs += [((x, y), f">> {name or 'world ' + addr.hex()[:6]}", (50, 20, 90)) for (x, y), (addr, name) in r.portals.items()]
+        for pos, text, colour in signs:
+            if crowded and pos != hover:
+                continue
+            sx, sy = self.to_screen(*pos)
+            lab = self.small.render(text, True, colour)
+            if crowded or tint:
+                pygame.draw.rect(s, (235, 250, 245), (sx - lab.get_width() // 2 - 5, sy - 8, lab.get_width() + 10, 16), border_radius=6)
+            s.blit(lab, (sx - lab.get_width() // 2, sy - 5))
 
     def draw(self):
-        s = self.screen
         now = time.time()
-        s.fill((24, 18, 40))
-        r = self.room
+        win, r = self.window, self.room
+        self.screen = win
         if r is None:
+            win.fill((24, 18, 40))
             t = self.big.render("HOPSPACE", True, (255, 120, 200))
-            s.blit(t, (W // 2 - t.get_width() // 2, H // 2 - 50))
+            win.blit(t, (W // 2 - t.get_width() // 2, H // 2 - 50))
             t = self.font.render(self.net.status, True, (200, 200, 220))
-            s.blit(t, (W // 2 - t.get_width() // 2, H // 2))
+            win.blit(t, (W // 2 - t.get_width() // 2, H // 2))
+            self.view = (1, 0, 0)
         else:
-            floor, wall = FLOORS[r.style & 7], WALLS[(r.style >> 3) & 7]
-            for x in range(r.w):
-                a, b = self.to_screen(x - 0.5, -0.5), self.to_screen(x + 0.5, -0.5)
-                pygame.draw.polygon(s, wall, [a, b, (b[0], b[1] - 84), (a[0], a[1] - 84)])
-            for y in range(r.h):
-                a, b = self.to_screen(-0.5, y - 0.5), self.to_screen(-0.5, y + 0.5)
-                pygame.draw.polygon(s, shade(wall, 0.75), [a, b, (b[0], b[1] - 84), (a[0], a[1] - 84)])
-            hover = self.to_tile(*pygame.mouse.get_pos())
-            for y in range(r.h):
-                for x in range(r.w):
-                    if (x, y) in r.walls:
-                        continue
-                    base = FLOORS[r.paint[(x, y)] - 1] if (x, y) in r.paint else floor
-                    col = shade(base, 0.93) if (x + y) % 2 else base
-                    if (x, y) in r.doors:
-                        col = (90, 200, 170)
-                    elif (x, y) in r.portals:
-                        col = (190, 120, 255)
-                    sx, sy = self.to_screen(x, y)
-                    self.diamond(sx, sy, col, border=shade(base, 0.75))
-                    items = r.furni.get((x, y))
-                    if items and itype(items[0]) == 4:
-                        c1, c2 = RUGS[irot(items[0])]
-                        self.diamond(sx, sy, c1, 3)
-                        self.diamond(sx, sy, c2, 9)
-                    if (x, y) == hover and not self.panel:
-                        pygame.draw.polygon(s, (255, 255, 255), [(sx, sy - TH), (sx + TW, sy), (sx, sy + TH), (sx - TW, sy)], 2)
-            things = [(x + y, 0, ("wall", x, y)) for (x, y) in r.walls]
-            things += [(x + y, 0, ("furni", x, y, v)) for (x, y), v in r.furni.items()]
-            for u in self.users.values():
-                (fx, fy), moving = u.where(now)
-                things.append((fx + fy, 1, ("user", u, fx, fy, moving)))
-            for _, _, th in sorted(things, key=lambda k: (k[0], k[1])):
-                if th[0] == "wall":
-                    self.box(*self.to_screen(th[1], th[2]), 60, shade(wall, 1.25), 0)
-                elif th[0] == "furni":
-                    sx, sy = self.to_screen(th[1], th[2])
-                    for i, b in enumerate(th[3]):
-                        if itype(b) != 4:
-                            self.draw_item(sx, sy - (SURFACE_H.get(itype(th[3][0]), 0) if i else 0), b, now)
-                else:
-                    u, fx, fy, moving = th[1:]
-                    sx, sy = self.to_screen(fx, fy)
-                    self.draw_avatar(sx, sy, u.look, now, moving, not moving and r.seat(u.pos),
-                                     u.emote, u.emote_start, u.name, u.id == self.me)
-            # door signs: all of them in a small room, only the one you point at when there are many
-            crowded = len(r.doors) + len(r.portals) > 4
-            signs = [((x, y), f"> {self.roomlist.get(t, ('?',))[0]}", (20, 60, 50)) for (x, y), t in r.doors.items()]
-            signs += [((x, y), f">> {name or 'world ' + addr.hex()[:6]}", (50, 20, 90)) for (x, y), (addr, name) in r.portals.items()]
-            for pos, text, colour in signs:
-                if crowded and pos != hover:
-                    continue
-                sx, sy = self.to_screen(*pos)
-                lab = self.small.render(text, True, colour)
-                if crowded:
-                    pygame.draw.rect(s, (235, 250, 245), (sx - lab.get_width() // 2 - 5, sy - 8, lab.get_width() + 10, 16), border_radius=6)
-                s.blit(lab, (sx - lab.get_width() // 2, sy - 5))
-            self.bubbles = [b for b in self.bubbles if now - b[3] < 14 and b[2] > 44]
+            z = self.settings["zoom"]
+            me = self.users.get(self.me)
+            if z > 1 and me:             # zoomed in: keep our own avatar in the middle
+                (fx, fy), _ = me.where(now)
+                ax, ay = self.to_screen(fx, fy)
+                self.view = (z, W / 2 - ax * z, (H - 36) / 2 - (ay - 20) * z)
+            else:
+                self.view = (1, 0, 0)
+            self.screen = self.scene
+            self.draw_scene(now)
+            self.screen = win
+            if self.view[0] == 1:
+                win.blit(self.scene, (0, 0))
+            else:
+                win.fill((24, 18, 40))
+                win.blit(pygame.transform.scale(self.scene, (int(W * z), int(H * z))), (int(self.view[1]), int(self.view[2])))
+            self.bubbles = [b for b in self.bubbles if now - b[3] < 14 and b[2] > 54]
             for text, bx, by, _ in self.bubbles:
                 lab = self.font.render(text, True, (20, 20, 30))
                 w = lab.get_width() + 16
-                bx = max(4, min(W - w - 4, int(bx - w / 2)))
-                pygame.draw.rect(s, (255, 255, 255), (bx, by, w, 22), border_radius=10)
-                pygame.draw.rect(s, (60, 60, 80), (bx, by, w, 22), 1, border_radius=10)
-                s.blit(lab, (bx + 8, by + 4))
-            lock = "  [locked]" if self.locked else ""
-            head = self.font.render(f"{self.world}  /  {r.name}{lock}  ({len(self.users)} here)", True, (255, 150, 210))
-            s.blit(head, (10, 8))
+                bx = max(4, min(W - w - 4, int(bx * self.view[0] + self.view[1] - w / 2)))
+                pygame.draw.rect(win, (255, 255, 255), (bx, by, w, 22), border_radius=10)
+                pygame.draw.rect(win, (60, 60, 80), (bx, by, w, 22), 1, border_radius=10)
+                win.blit(lab, (bx + 8, by + 4))
+            tags = ("  [locked]" if r.locked else "") + ("  [quiet]" if self.quiet else "")
+            head = self.font.render(f"{self.world}  /  {r.name}{tags}  ({len(self.users)} here)", True, (255, 150, 210))
+            pygame.draw.rect(win, (24, 18, 40), (0, 0, head.get_width() + 20, 24))
+            win.blit(head, (10, 8))
             for panel, rect, label in self.toolbar():
-                on = panel == self.panel
-                hot = rect.collidepoint(pygame.mouse.get_pos())
-                pygame.draw.rect(s, (255, 150, 210) if on else (90, 70, 135) if hot else (58, 46, 92), rect, border_radius=5)
-                t = self.small.render(label, True, (30, 20, 40) if on else (225, 225, 240))
-                s.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
+                self.button(rect, label, panel == self.panel, self.small)
             if self.panel:
                 self.draw_panel(now)
         # HUD
         stat = self.small.render(f"{self.net.status}   TX {self.net.tx} B   RX {self.net.rx} B", True, (150, 150, 180))
-        s.blit(stat, (W - stat.get_width() - 10, 10))
+        win.blit(stat, (W - stat.get_width() - 10, 10))
         lines = [(t, c) for t, c, born in self.log if now - born < 20]
         for i, (t, c) in enumerate(lines):
-            s.blit(self.font.render(t, True, c), (10, H - 44 - (len(lines) - i) * 20))
-        pygame.draw.rect(s, (40, 32, 64), (0, H - 36, W, 36))
+            win.blit(self.font.render(t, True, c), (10, H - 44 - (len(lines) - i) * 20))
+        pygame.draw.rect(win, (40, 32, 64), (0, H - 36, W, 36))
         cursor = "_" if int(now * 2) % 2 else " "
-        s.blit(self.font.render("> " + self.text + cursor, True, (240, 240, 255)), (10, H - 26))
+        win.blit(self.font.render("> " + self.text + cursor, True, (240, 240, 255)), (10, H - 26))
         tool = TOOLS[self.sel]
         if self.sel == T_DOOR and self.door_to in self.roomlist:
             tool += " to " + self.roomlist[self.door_to][0]
-        tip = self.small.render(f"right-click: [{tool}]  (Tab / wheel / F4)", True, (150, 220, 200))
-        s.blit(tip, (W - tip.get_width() - 10, H - 24))
+        tip = self.small.render(f"right-click: [{tool}]  (Tab / wheel / Build)", True, (150, 220, 200))
+        win.blit(tip, (W - tip.get_width() - 10, H - 24))
         if self.sel == T_PAINT and r is not None and not self.panel:
             for c, rect in self.swatches():
-                pygame.draw.rect(s, FLOORS[c - 1] if c else (30, 24, 48), rect, border_radius=4)
-                pygame.draw.rect(s, (255, 255, 255) if c == self.paint else (90, 90, 110), rect, 2, border_radius=4)
+                pygame.draw.rect(win, FLOORS[c - 1] if c else (30, 24, 48), rect, border_radius=4)
+                pygame.draw.rect(win, (255, 255, 255) if c == self.paint else (90, 90, 110), rect, 2, border_radius=4)
                 if c == 0:
-                    pygame.draw.line(s, (200, 80, 80), rect.topleft, rect.bottomright, 2)
+                    pygame.draw.line(win, (200, 80, 80), rect.topleft, rect.bottomright, 2)
         pygame.display.flip()
 
     def step(self):
+        now = time.time()
         self.net.pump()
-        if self.retry_at and time.time() > self.retry_at:
+        if self.retry_at and now > self.retry_at:
             self.retry_at = 0
             self.net.reconnect(self.retry_room)
         while True:
@@ -990,10 +1492,17 @@ class Game:
                 break
         for e in pygame.event.get():
             self.on_event(e)
-        # stepping onto a door to another world takes us there
+        if self.walks and now - self.walk_sent > 20 and self.room:
+            self.walks = []                  # the server never confirmed that walk: get back in step
+            self.net.send(C_GOTO, bytes([self.room.id]))
         me = self.users.get(self.me) if self.room else None
         if me:
-            _, moving = me.where(time.time())
+            _, moving = me.where(now)
+            steps = int((now - me.start) / STEP_TIME) if moving else 0
+            if moving and steps != self.steps:
+                self.audio.effect("step")
+            self.steps = steps
+            # stepping onto a door to another world takes us there
             if self.was_moving and not moving and me.pos in self.room.portals:
                 addr, name = self.room.portals[me.pos]
                 self.say("Travelling to another world...  (/back returns)")
@@ -1005,22 +1514,16 @@ class Game:
         while self.running:
             self.step()
             self.clock.tick(30)
+        self.stash()
         self.net.close()
         pygame.quit()
 
 
 def load_look(name):
-    try:
-        with open(os.path.join(HOME, f"look_{name}.json")) as f:
-            return int(json.load(f)["look"]) & 0xFFFF
-    except (OSError, ValueError, KeyError):
-        return random.Random(zlib.crc32(name.encode())).getrandbits(16)
-
-
-def save_look(name, look):
-    os.makedirs(HOME, exist_ok=True)
-    with open(os.path.join(HOME, f"look_{name}.json"), "w") as f:
-        json.dump({"look": look}, f)
+    saved = load_json(f"look_{name}.json", {})
+    if isinstance(saved.get("look"), int):
+        return saved["look"] & 0xFFFFF
+    return random.Random(zlib.crc32(name.encode())).getrandbits(17)    # random body and hair, no accessory
 
 
 if __name__ == "__main__":
