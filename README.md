@@ -6,8 +6,9 @@ works on LoRa (RNode), packet radio, TCP, or anything else Reticulum can use.
 
 ![A player-built room](screenshots/player-room.png)
 
-There is no pre-built hotel. You land in a bare "Commons", open the room list,
-and visit what people have made - or build your own.
+There is no pre-built hotel. You land in the "Commons", whose walls fill up
+with doors: every room a player makes gets one automatically. Walk through a
+door or open the room list to visit what people have made - or build your own.
 
 ## Run it
 
@@ -16,6 +17,9 @@ and visit what people have made - or build your own.
     python3 server.py --name "My World"      # prints the world address
     python3 client.py --name Zed <address>   # or omit the address to join
                                              # the first world you hear announce
+
+A server announces itself every 5 minutes (`--announce` changes that), so
+giving the client the address is the quick way in.
 
 Both use your normal Reticulum config (`~/.reticulum/config`). To play over
 LoRa, add your RNode there (use the legal frequency for your region):
@@ -34,10 +38,10 @@ LoRa, add your RNode there (use the legal frequency for your region):
 
 | Do this | To |
 |---|---|
-| F1 | room list (busiest first); click a room to visit |
-| F2 | avatar editor: skin, hair colour and style, shirt, pants |
-| F3 | friends list; click an online friend to join their room |
-| F4 | build menu |
+| Rooms button, F1 or Ctrl+1 | room list (busiest first); click a room to visit |
+| Avatar button, F2 or Ctrl+2 | avatar editor: skin, hair colour and style, shirt, pants |
+| Friends button, F3 or Ctrl+3 | friends list; click an online friend to join their room |
+| Build button, F4 or Ctrl+4 | build menu |
 | Left click a tile | walk there |
 | Left click a jukebox | next tune / off (everyone in the room hears it) |
 | Left click a game table | open its tic-tac-toe board |
@@ -49,7 +53,11 @@ LoRa, add your RNode there (use the legal frequency for your region):
 | `/sync` | re-send the room if something looks wrong |
 | `/help` | list every command |
 
-Green tiles are doors to other rooms. Purple tiles are doors to another world
+The buttons sit along the top of the window. If your system uses the F-keys
+for something else, use the buttons, Ctrl+1-4, or type `/rooms`, `/avatar`,
+`/friends`, `/build`.
+
+Green tiles are doors to other rooms; point at one to see where it leads. Purple tiles are doors to another world
 (another server): step on one and the client reconnects there. `/back`
 returns to the world you came from.
 
@@ -57,7 +65,7 @@ returns to the world you came from.
 
 | Do this | To |
 |---|---|
-| `/create <name> [w h]` | make a room (4-14 tiles a side, up to 3 per person) |
+| `/create <name> [w h]` | make a room (4-14 tiles a side, up to 3 per person); a door to it appears in the Commons |
 | Tab, mouse wheel or F4 | choose an item or tool |
 | Right click | place the chosen item, or pick up what is there |
 | "rotate" tool, or middle click | turn an item (rugs change pattern) |

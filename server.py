@@ -6,7 +6,7 @@
 
 Prints the world address (destination hash) that clients connect to.
 """
-import argparse, json, os, signal, sys, threading, time
+import argparse, json, os, queue, signal, sys, time, traceback
 import RNS
 from protocol import *
 
@@ -15,9 +15,9 @@ OWNER_CMDS = ("kick", "ban", "unban", "lock", "unlock", "limit", "allow", "disal
 
 
 def commons():
-    """The only built-in room: a bare landing spot. Everything else is player-made."""
-    r = Room(0, 9, 9, name="Commons")
-    r.furni = {(0, 0): [item(2)], (8, 0): [item(2)], (0, 8): [item(2)], (4, 4): [item(4)]}
+    """The only built-in room: a landing spot whose walls fill up with doors to player rooms."""
+    r = Room(0, 11, 11, name="Commons")
+    r.furni = {(0, 0): [item(2)], (10, 0): [item(2)], (0, 10): [item(2)], (5, 5): [item(4)]}
     return r
 
 
@@ -26,6 +26,7 @@ def server_fields(r, owner=None, owner_name=""):
     r.builders, r.banned = {}, {}        # identity hash -> name
     r.locked, r.limit = False, 0
     r.games = {}                         # tile -> tic-tac-toe state
+    r.commons_door = None                # where this room's door sits in the Commons
     return r
 
 
@@ -65,7 +66,7 @@ class World:
         self.dir = os.path.expanduser(datadir or "~/.hopspace")
         os.makedirs(self.dir, exist_ok=True)
         self.name = name
-        self.lock = threading.RLock()
+        self.inbox = queue.Queue()   # everything from the network, handled on one thread
         self.users = {}              # link -> User
         self.rooms = {0: server_fields(commons())}
         self.friends = {}            # identity -> {identity: name}
@@ -101,15 +102,20 @@ class World:
             r.style, r.track = d.get("style", 0), d.get("track", 0)
             r.builders, r.banned = d.get("builders", {}), d.get("banned", {})
             r.locked, r.limit = d.get("locked", False), d.get("limit", 0)
+            r.commons_door = tuple(d["commons_door"]) if d.get("commons_door") else None
             self.rooms[r.id] = r
         for r in self.rooms.values():
             r.doors = {k: t for k, t in r.doors.items() if t in self.rooms}
+        for r in sorted(self.rooms.values(), key=lambda r: r.id):
+            if r.owner:
+                self.add_commons_door(r)
         self.friends = data.get("friends", {})
         self.names = data.get("names", {})
 
     def save(self):
         rooms = [dict(id=r.id, w=r.w, h=r.h, name=r.name, owner=r.owner, owner_name=r.owner_name,
                       style=r.style, track=r.track, locked=r.locked, limit=r.limit,
+                      commons_door=list(r.commons_door) if r.commons_door else None,
                       builders=r.builders, banned=r.banned, walls=sorted(r.walls),
                       doors=[[x, y, t] for (x, y), t in r.doors.items()],
                       portals=[[x, y, a.hex(), n] for (x, y), (a, n) in r.portals.items()],
@@ -196,32 +202,33 @@ class World:
             next((r for r in self.rooms.values() if a and r.name.lower().startswith(a)), None)
 
     # --- link events ----------------------------------------------------
+    # Reticulum calls these from its own threads, sometimes while holding its channel
+    # lock. They only queue work; the game loop in run() is the one thread that touches
+    # game state and sends, so the two can never deadlock each other.
     def on_link(self, link):
-        with self.lock:
+        user = User(0, link)
+        user.out.channel.add_message_handler(lambda m: self.inbox.put(("msg", user, m.data)) or True)
+        link.set_link_closed_callback(lambda l: self.inbox.put(("closed", user, None)))
+        self.inbox.put(("link", user, None))
+
+    def process(self, kind, user, data):
+        if kind == "link":
             uid = self.free_id()
             if uid is None:
-                link.teardown()
-                return
-            user = User(uid, link)
-            self.users[link] = user
-        user.out.channel.add_message_handler(lambda m: self.on_message(user, m))
-        link.set_link_closed_callback(self.on_closed)
-
-    def on_closed(self, link):
-        with self.lock:
-            user = self.users.pop(link, None)
-            if user and user.name:
+                return user.link.teardown()
+            user.id = uid
+            self.users[user.link] = user
+        elif kind == "closed":
+            if self.users.pop(user.link, None) and user.name:
                 RNS.log(f"{user.name} left")
+                self.leave_games(user)
                 self.broadcast(user.room, [frame(S_LEAVE, bytes([user.id]))])
-
-    def on_message(self, user, msg):
-        with self.lock:
-            for op, p in unpack(msg.data):
+        elif user.link in self.users:
+            for op, p in unpack(data):
                 try:
                     self.handle(user, op, p)
-                except (IndexError, KeyError, ValueError) as e:
-                    RNS.log(f"bad frame {op} from {user.name}: {e}")
-        return True
+                except Exception as e:       # one bad message must never stop the world
+                    RNS.log(f"error handling frame {op} from {user.name}: {e!r}")
 
     # --- permissions ----------------------------------------------------
     def is_owner(self, u, room):
@@ -456,6 +463,15 @@ class World:
             return
         self.broadcast(room.id, [self.game_frame(pos, g)])
 
+    def leave_games(self, u):
+        """Free this player's seat in any unfinished game in the room they are leaving."""
+        room = self.rooms.get(u.room)
+        for pos, g in (room.games.items() if room else ()):
+            if g["status"] < 2 and u.id in (g["x"], g["o"]):
+                g["x"] = 0 if g["x"] == u.id else g["x"]
+                g["o"] = 0 if g["o"] == u.id else g["o"]
+                self.broadcast(room.id, [self.game_frame(pos, g)], skip=u)
+
     # --- text commands --------------------------------------------------
     def command(self, u, room, text, now):
         cmd, _, arg = text.partition(" ")
@@ -546,6 +562,20 @@ class World:
             self.notice(u, f"{arg} {'unbanned' if cmd == 'unban' else 'can no longer build here'}.")
 
     # --- rooms ----------------------------------------------------------
+    def add_commons_door(self, room):
+        """Give a player room a door on the Commons' edge. False if the walls are full."""
+        c = self.rooms[0]
+        spread = lambda n: list(range(1, n - 1, 2)) + list(range(2, n - 1, 2))   # every other tile first
+        xs, ys = spread(c.w), spread(c.h)
+        back = [t for x, y in zip(xs, ys) for t in ((x, 0), (0, y))]
+        front = [t for x, y in zip(xs, ys) for t in ((c.w - 1, y), (x, c.h - 1))]
+        free = [t for t in back + front if t not in c.doors and t not in c.furni]
+        slot = room.commons_door if room.commons_door in free else (free[0] if free else None)
+        room.commons_door = slot
+        if slot:
+            c.doors[slot] = room.id
+        return slot is not None
+
     def create_room(self, u, w, h, raw_name):
         if u.ident is None:
             return self.notice(u, "Your key could not be verified, so you can't own a room.")
@@ -565,7 +595,13 @@ class World:
         self.rooms[rid] = room
         self.dirty = True
         RNS.log(f"{u.name} built room '{name}' ({w}x{h})")
+        if self.add_commons_door(room):      # people in the Commons see the new door appear
+            n = name.encode()
+            self.broadcast(0, [frame(S_ROOMLIST, bytes([1, rid, 0, 0, len(n)]) + n),
+                               frame(S_DOOR, bytes([tile(*room.commons_door), rid]))])
         self.enter_room(u, rid)
+        if not room.commons_door:
+            self.notice(u, "The Commons has no wall space left for a door, but F1 still lists your room.")
 
     def delete_room(self, u):
         room = self.rooms[u.room]
@@ -589,7 +625,8 @@ class World:
         ok = lambda n: room.walkable(*n) and n not in room.doors and n not in room.portals
         near = [(dx + ax, dy + ay) for (dx, dy), target in room.doors.items() if target == came_from
                 for ax, ay in ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))]
-        every = [(x, y) for y in range(room.h) for x in range(room.w)]
+        every = sorted(((x, y) for y in range(room.h) for x in range(room.w)),     # middle of the room first
+                       key=lambda t: (abs(t[0] - room.w // 2) + abs(t[1] - room.h // 2), t))
         for free_only in (True, False):
             for n in near + every:
                 if ok(n) and not (free_only and n in busy):
@@ -621,6 +658,7 @@ class World:
                 return False
         old = u.room
         if old is not None:
+            self.leave_games(u)
             self.broadcast(old, [frame(S_LEAVE, bytes([u.id]))], skip=u)
         u.room, u.pos, u.path, u.emote = rid, self.spawn_point(room, old), None, 0
         self.send(u, self.snapshot(room, now, u))
@@ -629,16 +667,15 @@ class World:
 
     def tick(self):
         now = time.time()
-        with self.lock:
-            for u in list(self.users.values()):
-                if u.path and now - u.walk_start >= len(u.path) * STEP_TIME:
-                    u.pos, u.path = u.path[-1], None
-                    target = self.rooms[u.room].doors.get(u.pos)
-                    if target in self.rooms:
-                        self.enter_room(u, target)
-                u.out.pump()             # keep queued messages flowing
-            if self.dirty and now - self.last_save > 5:
-                self.save()
+        for u in list(self.users.values()):
+            if u.path and now - u.walk_start >= len(u.path) * STEP_TIME:
+                u.pos, u.path = u.path[-1], None
+                target = self.rooms[u.room].doors.get(u.pos)
+                if target in self.rooms:
+                    self.enter_room(u, target)
+            u.out.pump()             # keep queued messages flowing
+        if self.dirty and now - self.last_save > 5:
+            self.save()
 
     def run(self, announce_every):
         print(f"\n  {self.name} is open.\n  World address: {RNS.hexrep(self.dest.hash, delimit=False)}\n", flush=True)
@@ -648,11 +685,18 @@ class World:
                 if time.time() - last > announce_every:
                     self.dest.announce(app_data=self.name.encode()[:24])
                     last = time.time()
-                self.tick()
-                time.sleep(0.15)
+                try:
+                    try:
+                        self.process(*self.inbox.get(timeout=0.05))
+                        while True:
+                            self.process(*self.inbox.get_nowait())
+                    except queue.Empty:
+                        pass
+                    self.tick()
+                except Exception:
+                    RNS.log("game loop error:\n" + traceback.format_exc())
         finally:
-            with self.lock:
-                self.save()
+            self.save()
 
 
 if __name__ == "__main__":
@@ -660,7 +704,7 @@ if __name__ == "__main__":
     ap.add_argument("--name", default="Hopspace")
     ap.add_argument("--config", default=None, help="Reticulum config directory")
     ap.add_argument("--data", default=None, help="where to keep this world's files (default ~/.hopspace)")
-    ap.add_argument("--announce", type=int, default=900, help="seconds between announces")
+    ap.add_argument("--announce", type=int, default=300, help="seconds between announces")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # save on shutdown
     try:

@@ -4,7 +4,8 @@
     python3 client.py --name Zed                 # joins the first world it hears announce
     python3 client.py --name Zed <world address> # joins a specific world
 
-F1 rooms   F2 avatar   F3 friends   F4 build menu   /help lists every command
+Rooms, Avatar, Friends and Build have buttons at the top of the window; F1-F4 and
+Ctrl+1-4 open the same panels.  /help lists every command.
 Left click: walk, or use a jukebox / game table.  Type + Enter: chat.
 """
 import argparse, array, json, math, os, queue, random, threading, time, zlib
@@ -38,7 +39,8 @@ TUNES = [
     (0.11, [0, 2, 3, 5, 7, 8, 10, 12, 10, 8, 7, 5, 3, 2, 0, None]),
 ]
 HELP = [
-    "F1 rooms  F2 avatar  F3 friends  F4 build menu  /go <room>  /home  /sync  /address  /back",
+    "Panels: buttons at the top, F1-F4, Ctrl+1-4, or /rooms /avatar /friends /build",
+    "/go <room>  /home  /sync  /address  /back  /quit",
     "/wave /dance /jump    /w <name> <msg> whispers    /friend <name>  /unfriend <name>",
     "Build: /create <name> [w h]  /delete  /floor  /walls  /door <room>  /portal <address> [room]",
     "Right click uses the chosen tool (Tab, wheel or F4). Small items stack on tables.",
@@ -138,6 +140,11 @@ class Net:
         if gen != self.gen:
             return
         ident = RNS.Identity.recall(h)
+        while ident is None:         # path known but the world's key not heard yet
+            if gen != self.gen:
+                return
+            time.sleep(0.5)
+            ident = RNS.Identity.recall(h)
         dest = RNS.Destination(ident, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, ASPECT)
         self.status = "opening link..."
         self.link = RNS.Link(dest, established_callback=lambda l: self.on_up(l, gen),
@@ -168,9 +175,8 @@ class Net:
         return True
 
     def send(self, op, payload=b""):
-        if self.out:
+        if self.out:                 # queued here, sent by pump() on the main thread
             self.out.add(frame(op, payload))
-            self.out.pump()
 
     def pump(self):
         if self.out:
@@ -253,6 +259,7 @@ class Game:
         self.panel = None       # None | "rooms" | "friends" | "look" | "build" | ("game", tile)
         self.was_moving = False
         self.retry_at, self.retry_room = 0, None   # automatic reconnect after a dropped link
+        self.held = set()       # shortcut keys currently down, so holding one acts once
         self.running = True
 
     # --- coordinates ----------------------------------------------------
@@ -349,6 +356,8 @@ class Game:
                 self.room.portals.pop(untile(p[0]), None)
             else:
                 self.room.doors[untile(p[0])] = p[1]
+                if p[1] not in self.roomlist:
+                    self.net.send(C_LIST)        # a door to a room we have not heard of yet
         elif op == S_PORTAL:
             self.room.portals[untile(p[0])] = (bytes(p[1:17]), p[17:].decode("utf-8", "ignore"))
         elif op == S_JOIN:
@@ -388,7 +397,15 @@ class Game:
                [rid for rid, v in self.roomlist.items() if a and v[0].lower().startswith(a)]
         return hits[0] if hits else None
 
+    def toolbar(self):
+        names = [("Rooms F1", "rooms"), ("Avatar F2", "look"), ("Friends F3", "friends"), ("Build F4", "build"), ("Help", "help")]
+        return [(panel, pygame.Rect(10 + i * 88, 27, 84, 20), label) for i, (label, panel) in enumerate(names)]
+
     def open_panel(self, name):
+        if name == "help":
+            for line in HELP:
+                self.say(line, (150, 220, 200))
+            return
         self.panel = None if self.panel == name else name
         if self.panel == "rooms":
             self.net.send(C_LIST)        # ask for fresh visitor counts
@@ -446,10 +463,10 @@ class Game:
                 send(C_GOTO, bytes([mine[0]]))
             else:
                 self.say("make a room first: /create <name> [width height]")
-        elif cmd == "rooms":
-            self.open_panel("rooms")
-        elif cmd == "friends":
-            self.open_panel("friends")
+        elif cmd in ("rooms", "friends", "build", "help"):
+            self.open_panel(cmd)
+        elif cmd in ("avatar", "look"):
+            self.open_panel("look")
         elif cmd in ("floor", "walls") and self.room:
             st = self.room.style
             st = (st & 0x38) | ((st + 1) & 7) if cmd == "floor" else (st & 7) | ((((st >> 3) + 1) & 7) << 3)
@@ -458,9 +475,6 @@ class Game:
             e = {"wave": E_WAVE, "dance": E_DANCE, "jump": E_JUMP}[cmd]
             me = self.users.get(self.me)
             send(C_EMOTE, bytes([E_NONE if e == E_DANCE and me and me.emote == E_DANCE else e]))
-        elif cmd == "help":
-            for line in HELP:
-                self.say(line, (150, 220, 200))
         elif cmd == "quit":
             self.running = False
         elif cmd:
@@ -539,7 +553,12 @@ class Game:
             self.running = False
         elif e.type == pygame.KEYDOWN:
             keys = {pygame.K_F1: "rooms", pygame.K_F2: "look", pygame.K_F3: "friends", pygame.K_F4: "build"}
-            if e.key == pygame.K_RETURN:
+            if e.mod & pygame.KMOD_CTRL:     # Ctrl+1..4 work where F-keys are taken by the system
+                keys = {pygame.K_1: "rooms", pygame.K_2: "look", pygame.K_3: "friends", pygame.K_4: "build"}
+                if e.key in keys and e.key not in self.held:
+                    self.held.add(e.key)
+                    self.open_panel(keys[e.key])
+            elif e.key == pygame.K_RETURN:
                 line = self.text.strip()
                 self.text = ""
                 if line.startswith("/"):
@@ -551,17 +570,30 @@ class Game:
             elif e.key == pygame.K_TAB:
                 self.sel = (self.sel + 1) % len(TOOLS)
             elif e.key in keys:
-                self.open_panel(keys[e.key])
+                if e.key not in self.held:   # key repeat must not flip the panel open and shut
+                    self.held.add(e.key)
+                    self.open_panel(keys[e.key])
             elif e.key == pygame.K_F5:
                 self.net.reconnect()
             elif e.key == pygame.K_ESCAPE:
                 self.text, self.panel = "", None
             elif e.unicode and e.unicode.isprintable() and len(self.text.encode()) < MAX_CHAT:
                 self.text += e.unicode
+        elif e.type == pygame.KEYUP:
+            self.held.discard(e.key)
         elif e.type == pygame.MOUSEWHEEL:
-            self.sel = (self.sel - e.y) % len(TOOLS)
+            if not self.panel:
+                self.sel = (self.sel - e.y) % len(TOOLS)
+        elif e.type == pygame.MOUSEBUTTONDOWN and e.button > 3:
+            pass                             # wheel "buttons": handled as MOUSEWHEEL above
+        elif e.type == pygame.MOUSEBUTTONDOWN and self.room and e.button == 1 and \
+                any(rect.collidepoint(e.pos) for _, rect, _ in self.toolbar()):
+            for panel, rect, _ in self.toolbar():
+                if rect.collidepoint(e.pos):
+                    self.open_panel(panel)
         elif e.type == pygame.MOUSEBUTTONDOWN and self.panel:
-            self.panel_click(e.pos)
+            if e.button == 1:
+                self.panel_click(e.pos)
         elif e.type == pygame.MOUSEBUTTONDOWN and self.room:
             if self.sel == T_PAINT:
                 for c, rect in self.swatches():
@@ -893,13 +925,17 @@ class Game:
                     sx, sy = self.to_screen(fx, fy)
                     self.draw_avatar(sx, sy, u.look, now, moving, not moving and r.seat(u.pos),
                                      u.emote, u.emote_start, u.name, u.id == self.me)
-            for (x, y), target in r.doors.items():
-                lab = self.small.render(f"> {self.roomlist.get(target, ('?',))[0]}", True, (20, 60, 50))
-                sx, sy = self.to_screen(x, y)
-                s.blit(lab, (sx - lab.get_width() // 2, sy - 5))
-            for (x, y), (addr, name) in r.portals.items():
-                lab = self.small.render(f">> {name or 'world ' + addr.hex()[:6]}", True, (50, 20, 90))
-                sx, sy = self.to_screen(x, y)
+            # door signs: all of them in a small room, only the one you point at when there are many
+            crowded = len(r.doors) + len(r.portals) > 4
+            signs = [((x, y), f"> {self.roomlist.get(t, ('?',))[0]}", (20, 60, 50)) for (x, y), t in r.doors.items()]
+            signs += [((x, y), f">> {name or 'world ' + addr.hex()[:6]}", (50, 20, 90)) for (x, y), (addr, name) in r.portals.items()]
+            for pos, text, colour in signs:
+                if crowded and pos != hover:
+                    continue
+                sx, sy = self.to_screen(*pos)
+                lab = self.small.render(text, True, colour)
+                if crowded:
+                    pygame.draw.rect(s, (235, 250, 245), (sx - lab.get_width() // 2 - 5, sy - 8, lab.get_width() + 10, 16), border_radius=6)
                 s.blit(lab, (sx - lab.get_width() // 2, sy - 5))
             self.bubbles = [b for b in self.bubbles if now - b[3] < 14 and b[2] > 44]
             for text, bx, by, _ in self.bubbles:
@@ -912,7 +948,12 @@ class Game:
             lock = "  [locked]" if self.locked else ""
             head = self.font.render(f"{self.world}  /  {r.name}{lock}  ({len(self.users)} here)", True, (255, 150, 210))
             s.blit(head, (10, 8))
-            s.blit(self.small.render("F1 rooms   F2 avatar   F3 friends   F4 build   /help", True, (150, 150, 180)), (10, 28))
+            for panel, rect, label in self.toolbar():
+                on = panel == self.panel
+                hot = rect.collidepoint(pygame.mouse.get_pos())
+                pygame.draw.rect(s, (255, 150, 210) if on else (90, 70, 135) if hot else (58, 46, 92), rect, border_radius=5)
+                t = self.small.render(label, True, (30, 20, 40) if on else (225, 225, 240))
+                s.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
             if self.panel:
                 self.draw_panel(now)
         # HUD
@@ -989,5 +1030,12 @@ if __name__ == "__main__":
     ap.add_argument("--config", default=None, help="Reticulum config directory")
     a = ap.parse_args()
     name = clean_text(a.name, MAX_NAME).replace(" ", "_") or "guest"
-    net = Net(name, load_look(name), bytes.fromhex(a.address) if a.address else None, a.config)
+    address = None
+    if a.address:
+        try:
+            address = bytes.fromhex(a.address.strip().strip("<>"))
+            assert len(address) == 16
+        except (ValueError, AssertionError):
+            raise SystemExit("The world address should be the 32 hex characters the server prints.")
+    net = Net(name, load_look(name), address, a.config)
     Game(net).run()
