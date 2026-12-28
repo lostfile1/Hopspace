@@ -236,6 +236,16 @@ class World:
         self.air[3] += o.rx_packets
         o.air = o.packets = o.rx_air = o.rx_packets = 0
 
+    def gone(self, user):
+        """A player's link has closed, or a newer connection of theirs has replaced it."""
+        self.tally(user)
+        if self.users.pop(user.link, None) and user.name:
+            RNS.log(f"{user.name} left")
+            self.leave_games(user)
+            self.broadcast(user.room, [frame(S_LEAVE, bytes([user.id]))])
+            if user.room in self.rooms:
+                self.update_quiet(self.rooms[user.room])
+
     def process(self, kind, user, data):
         if kind == "link":
             uid = self.free_id()
@@ -244,13 +254,7 @@ class World:
             user.id = uid
             self.users[user.link] = user
         elif kind == "closed":
-            self.tally(user)
-            if self.users.pop(user.link, None) and user.name:
-                RNS.log(f"{user.name} left")
-                self.leave_games(user)
-                self.broadcast(user.room, [frame(S_LEAVE, bytes([user.id]))])
-                if user.room in self.rooms:
-                    self.update_quiet(self.rooms[user.room])
+            self.gone(user)
         elif user.link in self.users:
             for payload in user.out.receive(data):
                 for op, p in unpack(payload):
@@ -294,6 +298,10 @@ class World:
             ident.load_public_key(bytes(p[3:67]))
             if ident.validate(bytes(p[67:131]), u.link.link_id):   # they hold the private key
                 u.ident = ident.hash.hex()
+                for x in list(self.users.values()):      # same key, older connection: the radio dropped
+                    if x is not u and x.ident == u.ident:    # and they are back, so retire the stale one
+                        self.gone(x)
+                        x.link.teardown()
             name = clean_text(p[131:], MAX_NAME).replace(" ", "_") or f"guest{u.id}"
             taken = {x.name.lower() for x in self.users.values() if x.name}
             base, n = name, 2

@@ -59,6 +59,7 @@ HELP = [
     "Owner: /kick /ban /unban /allow /disallow <name>   /lock  /unlock  /limit <n>  /quiet on|off|auto",
     "Say it small: /heart /laugh /yes /wow /sad /what /clap /zzz (or the buttons, top right).",
     "/sign <words> then right-click puts up a sign. Click a notice board or guest book to read and write notes.",
+    "/name <new name> renames you. Your name, avatar and key are saved on this computer.",
     "Just for you: /sound on|off   /light auto|day|dusk|night   /zoom   /mute <name>  /unmute <name>   F11",
     "Radio: the Stats button (F6) shows where the traffic goes.  /batch auto|<seconds> sets the batching window.",
 ]
@@ -165,7 +166,7 @@ class Net:
             self.rns = RNS.Reticulum(configdir)
         # a persistent key proves who you are: your rooms and friends follow it
         os.makedirs(HOME, exist_ok=True)
-        idfile = os.path.join(HOME, f"key_{name}")
+        idfile = os.path.join(HOME, f"key_{name}")           # (the game itself passes the one saved key)
         if identity:
             self.identity = identity
         elif os.path.exists(idfile):
@@ -198,7 +199,7 @@ class Net:
             self.dest_hash = destination_hash
 
     def cache_file(self):
-        return f"rooms3_{self.name}_{self.dest_hash.hex()}.json"
+        return f"rooms3_{self.identity.hash.hex()[:12]}_{self.dest_hash.hex()}.json"
 
     def save_cache(self):
         if self.dest_hash:
@@ -435,6 +436,37 @@ class Game:
         a, b = (mx - ox) / TW, (my - oy) / TH
         return round((a + b) / 2), round((b - a) / 2)
 
+    # --- keeping text inside its box ------------------------------------
+    @staticmethod
+    def fit(font, text, width):
+        """The text, cut short with "..." if it would be wider than `width` pixels."""
+        if font.size(text)[0] <= width:
+            return text
+        while text and font.size(text + "...")[0] > width:
+            text = text[:-1]
+        return text + "..."
+
+    @staticmethod
+    def wrap(font, text, width):
+        """The text broken into lines no wider than `width` pixels."""
+        lines = [""]
+        for word in text.split(" "):
+            trial = (lines[-1] + " " + word) if lines[-1] else word
+            if font.size(trial)[0] <= width:
+                lines[-1] = trial
+                continue
+            if lines[-1]:
+                lines.append("")
+            while font.size(word)[0] > width:            # one word longer than the line: split it
+                cut = len(word)
+                while cut > 1 and font.size(word[:cut])[0] > width:
+                    cut -= 1
+                lines[-1] = word[:cut]
+                lines.append("")
+                word = word[cut:]
+            lines[-1] = word
+        return lines
+
     # --- messages on screen ---------------------------------------------
     def say(self, text, colour=(255, 230, 140)):
         self.log.append((text, colour, time.time()))
@@ -622,9 +654,11 @@ class Game:
                 text = PHRASES[raw[0] - 1] if len(raw) == 1 and 0 < raw[0] <= len(PHRASES) else raw.decode("utf-8", "ignore")
                 (fx, fy), _ = u.where(now)
                 sx, _ = self.to_screen(fx, fy)
+                lines = self.wrap(self.font, f"{u.name}: {text}", 380)
+                tall = 6 + 16 * len(lines)
                 for b in self.bubbles:
-                    b[2] -= 26
-                self.bubbles.append([f"{u.name}: {text}", sx, 118, now])
+                    b[2] -= tall + 4
+                self.bubbles.append([lines, sx, 140 - tall, now])
                 self.history.append((now, f"{u.name}: {text}", (230, 230, 240)))
                 if p[0] != self.me:
                     self.audio.effect("chat")
@@ -647,10 +681,6 @@ class Game:
         return out + [("help", pygame.Rect(10 + 6 * 88, 27, 60, 20), "Help")]
 
     def open_panel(self, name):
-        if name == "help":
-            for line in HELP:
-                self.say(line, (150, 220, 200))
-            return
         self.panel = None if self.panel == name else name
         self.scroll = 0
         if self.panel == "rooms":
@@ -704,6 +734,17 @@ class Game:
                 return self.say("usage: /portal <world address> [room name]   (/address shows this world's)")
             self.portal_to, self.sel = (raw, clean_text(name, 16)), T_PORTAL
             self.say("Right-click a tile to put a door to that world there.")
+        elif cmd == "name":
+            new = clean_text(arg, MAX_NAME).replace(" ", "_")
+            if not new or new == self.net.name:
+                return self.say(f"Your name is {self.net.name}. Change it with /name <new name> (up to {MAX_NAME} letters).")
+            self.net.name = new
+            save_look(new, self.net.look)
+            save_profile(name=new, look=self.net.look)
+            self.say(f"You are now {new}. Your rooms, friends and avatar come with you. Reconnecting...")
+            here = self.room.name if self.room else None
+            self.stash()
+            self.net.travel(self.net.dest_hash, here, remember=False)       # rejoin under the new name
         elif cmd == "address":
             self.say("This world's address: " + (self.net.dest_hash.hex() if self.net.dest_hash else "?"))
         elif cmd == "back":
@@ -885,7 +926,7 @@ class Game:
             if self.BUTTON.collidepoint(pos):
                 keep = False
                 send(C_LOOK, self.net.look.to_bytes(3, "big"))
-                save_json(f"look_{self.net.name}.json", {"look": self.net.look})
+                save_look(self.net.name, self.net.look)
         elif self.panel == "stats":
             keep = self.BUTTON.collidepoint(pos)
             if keep:
@@ -1453,7 +1494,7 @@ class Game:
         s = self.screen
         pygame.draw.rect(s, (36, 28, 60), (W // 2 - 210, 90, 420, height), border_radius=10)
         pygame.draw.rect(s, (255, 150, 210), (W // 2 - 210, 90, 420, height), 2, border_radius=10)
-        s.blit(self.font.render(title, True, (255, 150, 210)), (W // 2 - 190, 106))
+        s.blit(self.font.render(self.fit(self.font, title, 380), True, (255, 150, 210)), (W // 2 - 190, 106))
 
     def button(self, rect, text, on=False, font=None):
         hot = rect.collidepoint(pygame.mouse.get_pos())
@@ -1465,8 +1506,8 @@ class Game:
         s = self.screen
         if rect.collidepoint(pygame.mouse.get_pos()):
             pygame.draw.rect(s, (70, 56, 110), rect, border_radius=5)
-        s.blit(self.font.render(text, True, colour), (rect.x + 8, rect.y + 5))
-        n = self.font.render(right, True, (150, 220, 200))
+        n = self.font.render(self.fit(self.font, right, rect.w - 90), True, (150, 220, 200))
+        s.blit(self.font.render(self.fit(self.font, text, rect.w - n.get_width() - 28), True, colour), (rect.x + 8, rect.y + 5))
         s.blit(n, (rect.right - n.get_width() - 8, rect.y + 5))
 
     def draw_game(self):
@@ -1475,8 +1516,8 @@ class Game:
         self.frame_panel(GAMES[gtype][0].capitalize(), 440)
         who = lambda uid: self.users[uid].name if uid in self.users else ("open seat" if uid == 0 else "someone")
         msg = [f"X to move ({who(xid)})", f"O to move ({who(oid)})", f"X wins - {who(xid)}!", f"O wins - {who(oid)}!", "Draw."][status]
-        s.blit(self.font.render(msg, True, (240, 240, 255)), (W // 2 - 190, 134))
-        s.blit(self.small.render(f"X (pink): {who(xid)}     O (teal): {who(oid)}", True, (170, 170, 190)), (W // 2 - 190, 156))
+        s.blit(self.font.render(self.fit(self.font, msg, 380), True, (240, 240, 255)), (W // 2 - 190, 134))
+        s.blit(self.small.render(self.fit(self.small, f"X (pink): {who(xid)}     O (teal): {who(oid)}", 380), True, (170, 170, 190)), (W // 2 - 190, 156))
         X, O = (255, 150, 210), (150, 220, 200)
         squares = self.game_cells(gtype)
         if gtype == G_CHECKERS:
@@ -1493,8 +1534,8 @@ class Game:
                         pygame.draw.circle(s, (40, 30, 60), rect.center, 6, 3)
             s.blit(self.small.render("X moves up the board. Click a piece, then where it goes.", True, (170, 170, 190)), (W // 2 - 190, 468))
         elif gtype == G_SHIPS:
-            for label, x in ((f"{who(xid)}'s waters (O fires here)", W // 2 - 190), (f"{who(oid)}'s waters (X fires here)", W // 2 + 22)):
-                s.blit(self.small.render(label, True, (170, 170, 190)), (x, 210))
+            for label, x in ((f"{who(xid)} - O fires here", W // 2 - 190), (f"{who(oid)} - X fires here", W // 2 + 22)):
+                s.blit(self.small.render(self.fit(self.small, label, 166), True, (170, 170, 190)), (x, 210))
             for i, rect in squares:
                 pygame.draw.rect(s, (50, 80, 130), rect, border_radius=3)
                 if cells[i] == 1:
@@ -1518,6 +1559,9 @@ class Game:
         for g, rect in self.game_buttons():
             self.button(rect, GAMES[g][0], g == gtype, self.small)
 
+    def status_text(self):
+        return f"{self.net.status}   {self.link_text()[1]}   TX {self.net.tx} B   RX {self.net.rx} B"
+
     def draw_board(self):
         s, t = self.screen, self.panel[1]
         self.frame_panel("Guest book" if self.room.holds(t, (52,)) else "Notice board")
@@ -1529,18 +1573,15 @@ class Game:
         for index, (name, day, text), block, cross in self.board_rows():
             pygame.draw.rect(s, (58, 46, 92), block, border_radius=6)
             when = (datetime.date(2026, 1, 1) + datetime.timedelta(days=day)).strftime("%b %d")
-            s.blit(self.small.render(f"{name}  -  {when}", True, (255, 150, 210)), (block.x + 8, block.y + 4))
-            words, lines = text.split(" "), [""]
-            for word in words:                           # wrap to the note's width
-                if self.small.size(lines[-1] + " " + word)[0] > 350 and lines[-1]:
-                    lines.append(word)
-                else:
-                    lines[-1] = (lines[-1] + " " + word).strip()
+            s.blit(self.small.render(self.fit(self.small, f"{name}  -  {when}", 340), True, (255, 150, 210)), (block.x + 8, block.y + 4))
+            lines = self.wrap(self.small, text, 350)
+            if len(lines) > 2:
+                lines = [lines[0], self.fit(self.small, " ".join(lines[1:]), 350)]
             for k, line in enumerate(lines[:2]):
                 s.blit(self.small.render(line, True, (235, 235, 245)), (block.x + 8, block.y + 17 + k * 12))
             pygame.draw.rect(s, (110, 80, 160) if cross.collidepoint(pygame.mouse.get_pos()) else (80, 64, 120), cross, border_radius=4)
             s.blit(self.small.render("x", True, (240, 240, 255)), (cross.x + 6, cross.y + 2))
-        s.blit(self.small.render("Type a note in the chat bar and press Enter.  x takes down a note of yours.", True, (170, 170, 190)), (W // 2 - 196, 548))
+        s.blit(self.small.render("Type a note below and press Enter.  x takes down a note of yours.", True, (170, 170, 190)), (W // 2 - 196, 548))
 
     def link_text(self):
         """Signal bars (1-4) and a short description of the link."""
@@ -1600,9 +1641,10 @@ class Game:
                  (f"Last action confirmed in {net.delay:.2f} s." if net.delay is not None else "Walk somewhere to time the link."),
                  "Link: " + (link or "not connected") + (f"  quality {q:.0f}%" if q is not None else "") +
                  ("" if rssi is not None or not link else "   (no signal readings: not a radio link)")]
-        for line in notes:
-            s.blit(self.small.render(line, True, dim), (x, y))
-            y += 16
+        for line in [part for note in notes for part in self.wrap(self.small, note, 384)]:
+            if y < 462:                                  # never run into the button below
+                s.blit(self.small.render(line, True, dim), (x, y))
+            y += 15
         self.button(self.BUTTON, "Reset counters")
 
     def draw_panel(self, now):
@@ -1628,9 +1670,21 @@ class Game:
             lines = self.history[max(0, len(self.history) - 18 - self.scroll):len(self.history) - self.scroll]
             for i, (ts, text, colour) in enumerate(lines):
                 s.blit(self.small.render(time.strftime("%H:%M", time.localtime(ts)), True, (140, 140, 165)), (W // 2 - 196, 140 + i * 23))
-                s.blit(self.small.render(text[:64], True, colour), (W // 2 - 160, 140 + i * 23))
+                s.blit(self.small.render(self.fit(self.small, text, 352), True, colour), (W // 2 - 160, 140 + i * 23))
             if not self.history:
                 s.blit(self.font.render("Nothing said yet.", True, (200, 200, 220)), (W // 2 - 190, 146))
+        elif self.panel == "help":           # wider than the other panels so each tip fits on a line or two
+            box = pygame.Rect(W // 2 - 360, 70, 720, 500)
+            pygame.draw.rect(s, (36, 28, 60), box, border_radius=10)
+            pygame.draw.rect(s, (255, 150, 210), box, 2, border_radius=10)
+            s.blit(self.font.render("Help - click anywhere to close", True, (255, 150, 210)), (box.x + 20, box.y + 16))
+            y = box.y + 46
+            for tip in HELP:
+                for k, line in enumerate(self.wrap(self.small, tip.strip(), box.w - 40)):
+                    if y < box.bottom - 18:
+                        s.blit(self.small.render(line, True, (235, 235, 245) if k == 0 else (200, 200, 220)), (box.x + 20, y))
+                    y += 16
+                y += 6
         elif self.panel == "stats":
             self.draw_stats(now)
         elif isinstance(self.panel, tuple) and self.panel[0] == "board":
@@ -1641,7 +1695,8 @@ class Game:
                 self.button(rect, TOOLS[i], i == self.sel, self.small)
             s.blit(self.small.render("Ctrl+R turns the next item.  Ctrl+Z undoes a step.  Esc leaves build mode.", True, (170, 170, 190)), (W // 2 - 200, 548))
         elif self.panel == "look":
-            self.frame_panel("Your avatar", 430)
+            self.frame_panel(f"Your avatar - {self.net.name}", 430)
+            s.blit(self.small.render("Saved on this computer. Change your name with /name <new name>.", True, (170, 170, 190)), (W // 2 - 190, 124))
             look = self.net.look
             self.draw_avatar(W // 2 - 130, 300, look, now)
             self.draw_avatar(W // 2 - 130, 390, look, now, emote=E_DANCE)
@@ -1771,6 +1826,7 @@ class Game:
             s.blit(label, (int(sx) - label.get_width() // 2, int(sy)))
         for text, sx, sy in words:           # what a nearby sign says
             lab = self.small.render(text, True, (60, 40, 20))
+            sx = max(lab.get_width() // 2 + 8, min(W - lab.get_width() // 2 - 8, sx))
             pygame.draw.rect(s, (240, 220, 170), (sx - lab.get_width() // 2 - 6, sy - 3, lab.get_width() + 12, 18), border_radius=5)
             pygame.draw.rect(s, (120, 85, 50), (sx - lab.get_width() // 2 - 6, sy - 3, lab.get_width() + 12, 18), 1, border_radius=5)
             s.blit(lab, (sx - lab.get_width() // 2, sy))
@@ -1795,6 +1851,7 @@ class Game:
                 continue
             sx, sy = self.to_screen(*pos)
             lab = self.small.render(text, True, colour)
+            sx = max(lab.get_width() // 2 + 8, min(W - lab.get_width() // 2 - 8, sx))
             if crowded or tint:
                 pygame.draw.rect(s, (235, 250, 245), (sx - lab.get_width() // 2 - 5, sy - 8, lab.get_width() + 10, 16), border_radius=6)
             s.blit(lab, (sx - lab.get_width() // 2, sy - 5))
@@ -1828,15 +1885,18 @@ class Game:
                 win.fill((24, 18, 40))
                 win.blit(pygame.transform.scale(self.scene, (int(W * z), int(H * z))), (int(self.view[1]), int(self.view[2])))
             self.bubbles = [b for b in self.bubbles if now - b[3] < 14 and b[2] > 54]
-            for text, bx, by, _ in self.bubbles:
-                lab = self.font.render(text, True, (20, 20, 30))
-                w = lab.get_width() + 16
+            for lines, bx, by, _ in self.bubbles:
+                w = max(self.font.size(line)[0] for line in lines) + 16
+                tall = 6 + 16 * len(lines)
                 bx = max(4, min(W - w - 4, int(bx * self.view[0] + self.view[1] - w / 2)))
-                pygame.draw.rect(win, (255, 255, 255), (bx, by, w, 22), border_radius=10)
-                pygame.draw.rect(win, (60, 60, 80), (bx, by, w, 22), 1, border_radius=10)
-                win.blit(lab, (bx + 8, by + 4))
+                pygame.draw.rect(win, (255, 255, 255), (bx, by, w, tall), border_radius=10)
+                pygame.draw.rect(win, (60, 60, 80), (bx, by, w, tall), 1, border_radius=10)
+                for k, line in enumerate(lines):
+                    win.blit(self.font.render(line, True, (20, 20, 30)), (bx + 8, by + 4 + k * 16))
             tags = ("  [locked]" if r.locked else "") + ("  [quiet]" if self.quiet else "")
-            head = self.font.render(f"{self.world}  /  {r.name}{tags}  ({len(self.users)} here)", True, (255, 150, 210))
+            room_for_head = W - 60 - self.small.size(self.status_text())[0]
+            head = self.font.render(self.fit(self.font, f"{self.world}  /  {r.name}{tags}  ({len(self.users)} here)", room_for_head),
+                                    True, (255, 150, 210))
             pygame.draw.rect(win, (24, 18, 40), (0, 0, head.get_width() + 20, 24))
             win.blit(head, (10, 8))
             for panel, rect, label in self.toolbar():
@@ -1845,17 +1905,21 @@ class Game:
                 self.draw_panel(now)
         # HUD
         bars, link = self.link_text()
-        stat = self.small.render(f"{self.net.status}   {link}   TX {self.net.tx} B   RX {self.net.rx} B", True, (150, 150, 180))
+        stat = self.small.render(self.fit(self.small, self.status_text(), W - 60), True, (150, 150, 180))
         win.blit(stat, (W - stat.get_width() - 10, 10))
         for i in range(4):                   # signal bars: from the radio's SNR, else from round-trip time
             colour = ((230, 90, 80), (240, 180, 70), (150, 220, 120), (120, 230, 160))[max(0, bars - 1)] if i < bars else (70, 66, 96)
             pygame.draw.rect(win, colour, (W - stat.get_width() - 34 + i * 5, 19 - i * 3, 4, 3 + i * 3))
-        lines = [(t, c) for t, c, born in self.log if now - born < 20]
+        lines = [(part, c) for t, c, born in self.log if now - born < 20 for part in self.wrap(self.font, t, W - 24)][-10:]
         for i, (t, c) in enumerate(lines):
-            win.blit(self.font.render(t, True, c), (10, H - 44 - (len(lines) - i) * 20))
+            y = H - 44 - (len(lines) - i) * 20
+            back = pygame.Surface((self.font.size(t)[0] + 12, 20), pygame.SRCALPHA)
+            back.fill((24, 18, 40, 190))                 # keeps the line readable over the room or a panel
+            win.blit(back, (4, y - 2))
+            win.blit(self.font.render(t, True, c), (10, y))
         pygame.draw.rect(win, (40, 32, 64), (0, H - 36, W, 36))
         cursor = "_" if int(now * 2) % 2 else " "
-        win.blit(self.font.render("> " + self.text + cursor, True, (240, 240, 255)), (10, H - 26))
+        typing = self.text
         if self.sel is None:
             tip = self.small.render("Build button (or Tab) to decorate", True, (130, 130, 160))
             if r is not None and not self.panel:
@@ -1866,10 +1930,14 @@ class Game:
             if self.sel == T_DOOR and self.door_to in self.roomlist:
                 tool += " to " + self.roomlist[self.door_to][0]
             facing = f", facing {'NW NE SE SW'.split()[self.rot]}" if self.sel < len(FURNI) else ""
-            tip = self.small.render(f"BUILD MODE: right-click places [{tool}]{facing}   Shift+right-click turns   Esc exits", True, (150, 220, 200))
+            tip = self.small.render(f"BUILD: right-click places [{tool}]{facing}  -  Esc exits", True, (150, 220, 200))
             if r is not None and not self.panel:
                 for what, rect, label in self.build_bar():
                     self.button(rect, label, False, self.small)
+        room_to_type = W - 40 - tip.get_width()          # the chat line stops short of the hint on its right
+        while typing and self.font.size("> " + typing + "_")[0] > room_to_type:
+            typing = typing[1:]                          # long line: show its end, where the cursor is
+        win.blit(self.font.render("> " + typing + cursor, True, (240, 240, 255)), (10, H - 26))
         win.blit(tip, (W - tip.get_width() - 10, H - 24))
         if self.sel == T_PAINT and r is not None and not self.panel:
             for c, rect in self.swatches():
@@ -1923,21 +1991,79 @@ def load_look(name):
     return random.Random(zlib.crc32(name.encode())).getrandbits(17)    # random body and hair, no accessory
 
 
+def save_look(name, look):
+    save_json(f"look_{name}.json", {"look": look})
+    if load_json("profile.json", {}).get("name") == name:
+        save_profile(look=look)
+
+
+def save_profile(**changes):
+    """profile.json remembers who you are between runs: name, avatar and the last world."""
+    save_json("profile.json", {**load_json("profile.json", {}), **changes})
+
+
+def load_identity(name):
+    """One key for this player, whatever they are called. Older installs kept one per name."""
+    os.makedirs(HOME, exist_ok=True)
+    path, old = os.path.join(HOME, "key"), os.path.join(HOME, f"key_{name}")
+    if os.path.exists(path):
+        return RNS.Identity.from_file(path)
+    identity = RNS.Identity.from_file(old) if os.path.exists(old) else RNS.Identity()
+    identity.to_file(path)
+    return identity
+
+
+def ask_name():
+    """First run: a small window asking what to be called."""
+    pygame.display.init()
+    pygame.font.init()
+    screen = pygame.display.set_mode((W, H))
+    pygame.display.set_caption("Hopspace")
+    pygame.key.set_repeat(400, 40)
+    big, font, small = pygame.font.Font(None, 36), pygame.font.Font(None, 28), pygame.font.Font(None, 18)
+    text, clock = "", pygame.time.Clock()
+    while True:
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                raise SystemExit
+            if e.type == pygame.KEYDOWN:
+                name = clean_text(text, MAX_NAME).replace(" ", "_")
+                if e.key == pygame.K_RETURN and name:
+                    return name
+                if e.key == pygame.K_BACKSPACE:
+                    text = text[:-1]
+                elif e.unicode and e.unicode.isprintable() and len(text.encode()) < MAX_NAME:
+                    text += e.unicode
+        screen.fill((24, 18, 40))
+        for surf, y in ((big.render("HOPSPACE", True, (255, 120, 200)), 210),
+                        (small.render(f"What should people call you? (up to {MAX_NAME} letters)  Press Enter when done.", True, (200, 200, 220)), 270),
+                        (font.render(text + ("_" if int(time.time() * 2) % 2 else " "), True, (240, 240, 255)), 310),
+                        (small.render("It is saved on this computer, and you can change it later with /name.", True, (140, 140, 165)), 360)):
+            screen.blit(surf, (W // 2 - surf.get_width() // 2, y))
+        pygame.display.flip()
+        clock.tick(30)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Hopspace client")
-    ap.add_argument("address", nargs="?", help="world address (hex); omit to join the first world announced")
-    ap.add_argument("--name", default=f"guest{random.randint(10, 99)}")
+    ap.add_argument("address", nargs="?", help="world address (hex); omit to return to the last world you gave")
+    ap.add_argument("--name", default=None, help="your name (asked on first run, then remembered)")
+    ap.add_argument("--any", action="store_true", help="join the first world heard announcing, not the last one used")
     ap.add_argument("--config", default=None, help="Reticulum config directory")
     a = ap.parse_args()
-    name = clean_text(a.name, MAX_NAME).replace(" ", "_") or "guest"
+    profile = load_json("profile.json", {})
     address = None
-    if a.address:
+    given = a.address or (None if a.any else profile.get("world"))
+    if given:
         try:
-            address = bytes.fromhex(a.address.strip().strip("<>"))
+            address = bytes.fromhex(given.strip().strip("<>"))
             assert len(address) == 16
         except (ValueError, AssertionError):
             raise SystemExit("The world address should be the 32 hex characters the server prints.")
+    name = clean_text(a.name or profile.get("name") or "", MAX_NAME).replace(" ", "_") or ask_name()
+    look = profile["look"] if isinstance(profile.get("look"), int) and name == profile.get("name") else load_look(name)
+    save_profile(name=name, look=look, **({"world": address.hex()} if a.address else {}))
     batch = load_json("settings.json", {}).get("batch", "auto")
     Net.batch = batch if isinstance(batch, (int, float)) else None
-    net = Net(name, load_look(name), address, a.config)
+    net = Net(name, look & 0xFFFFF, address, a.config, identity=load_identity(name))
     Game(net).run()

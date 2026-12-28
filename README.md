@@ -15,11 +15,14 @@ door or open the room list to visit what people have made - or build your own.
     pip install rns pygame
 
     python3 server.py --name "My World"      # prints the world address
-    python3 client.py --name Zed <address>   # or omit the address to join
-                                             # the first world you hear announce
+    python3 client.py <address>              # first time: asks what to call you
+    python3 client.py                        # afterwards: same name, same avatar, same world
 
-A server announces itself every 5 minutes (`--announce` changes that), so
-giving the client the address is the quick way in.
+The client remembers who you are between runs: your name, your avatar, your
+key and the last world address you gave it. `--name <name>` sets the name from
+the command line, `/name <new name>` changes it in the game, and `--any` joins
+the first world heard announcing in place of the remembered one. A server
+announces itself every 5 minutes (`--announce` changes that).
 
 Both use your normal Reticulum config (`~/.reticulum/config`). To play over
 LoRa, add your RNode there (use the legal frequency for your region):
@@ -55,6 +58,7 @@ LoRa, add your RNode there (use the legal frequency for your region):
 | `/friend <name>` | ask to be friends, or accept their request |
 | `/go <room>`, `/home` | jump to a room by name / to a room you made |
 | `/sync` | re-send the room if something looks wrong |
+| `/name <new name>` | rename yourself (your rooms, friends and avatar come with you) |
 | Help button or `/help` | list every command |
 
 Green tiles are doors to other rooms; point at one to see where it leads.
@@ -170,11 +174,18 @@ server also logs its total estimated airtime every 10 minutes.
 
 ## Keys and ownership
 
-Your key is made on first run and kept in `~/.hopspace/key_<name>`. When you
-connect, the client proves it holds that key, and the server ties your rooms,
-friends, bans and build permissions to it - not to your nickname. Keep the
-file to keep your rooms. The same key works in every world. The server keeps
-its state in `~/.hopspace/world.json` (or the folder given with `--data`).
+Your key is made on first run and kept in `~/.hopspace/key`. When you connect,
+the client proves it holds that key, and the server ties your rooms, friends,
+bans and build permissions to it - not to your nickname, so renaming yourself
+changes nothing else. Keep the file to keep your rooms. The same key works in
+every world. Your name, avatar and last world are in `~/.hopspace/profile.json`.
+
+If your radio drops and you reconnect, the server recognises the key and
+retires the old connection, so you come back under your own name and no
+"ghost" of you is left standing in the room.
+
+The server keeps its state in `~/.hopspace/world.json` (or the folder given
+with `--data`).
 
 ## Why it fits on LoRa
 
