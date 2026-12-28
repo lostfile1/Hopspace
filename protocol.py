@@ -32,14 +32,14 @@ QUIET_GAP = 8.0         # seconds between movement updates per person in a quiet
 # client -> server
 (C_HELLO, C_WALK, C_CHAT, C_GOTO, C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR,
  C_LIST, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE, C_LOOK, C_EMOTE, C_JUKE, C_GAME, C_CMD,
- C_FRIENDS, C_CACHE) = range(1, 23)
+ C_FRIENDS, C_CACHE, C_SIGN, C_BOARD) = range(1, 25)
 # server -> client
 (S_WELCOME, S_ROOM, S_JOIN, S_LEAVE, S_WALK, S_CHAT, S_FURNI, S_UNFURNI, S_ROOMLIST, S_NOTICE,
  S_WALL, S_DOOR, S_STYLE, S_PORTAL, S_PAINT, S_ROTATE, S_LOOK, S_EMOTE, S_JUKE, S_GAME,
- S_WHISPER, S_FRIENDS, S_SAME, S_LOCK, S_QUIET) = range(0x81, 0x9A)
+ S_WHISPER, S_FRIENDS, S_SAME, S_LOCK, S_QUIET, S_SIGN, S_NOTE) = range(0x81, 0x9C)
 # live messages that change a room's contents: each one moves its version on by exactly one,
 # on the server and on every client in the room, so a cached copy can be checked with 2 bytes
-BUMPS = {S_FURNI, S_UNFURNI, S_ROTATE, S_PAINT, S_STYLE, S_WALL, S_DOOR, S_PORTAL, S_JUKE, S_LOCK}
+BUMPS = {S_FURNI, S_UNFURNI, S_ROTATE, S_PAINT, S_STYLE, S_WALL, S_DOOR, S_PORTAL, S_JUKE, S_LOCK, S_SIGN}
 
 # chat lines sent as a single byte
 PHRASES = ["hello", "hi", "hey", "bye", "brb", "back", "lol", "haha", "ok", "yes", "no", "thanks",
@@ -54,6 +54,9 @@ GAME_QUERY, GAME_NEW = 255, 254
 DARK = [i for i in range(64) if (i // 8 + i % 8) % 2]     # the 32 squares checkers is played on
 
 E_NONE, E_WAVE, E_DANCE, E_JUMP = 0, 1, 2, 3
+# quick reactions shown over your head: emote numbers 4 and up
+REACTIONS = ["heart", "laugh", "yes", "wow", "sad", "what", "clap", "zzz"]
+E_REACT = 4
 
 # furniture: id -> (name, solid, sit, surface, small)
 #   surface: a small item can be stacked on top      small: can sit on a surface
@@ -108,7 +111,15 @@ FURNI = {
     47: ("christmas tree", True, False, False, False),
     48: ("gift", True, False, False, True),
     49: ("globe", True, False, False, True),
+    50: ("sign", True, False, False, True),
+    51: ("notice board", True, False, False, False),
+    52: ("guest book", True, False, False, True),
 }
+F_SIGN = 50
+F_NOTES = (51, 52)      # things people can leave notes on
+MAX_SIGNS, MAX_SIGN = 20, 48            # signs per room, bytes of text on one
+MAX_NOTES, MAX_NOTE = 12, 80            # notes kept per board, bytes in one
+NOTES_SAME = 255                        # "your saved copy of this board is current"
 FLAT = (4, 31)          # drawn as part of the floor
 
 # ready-made rooms: both sides know them, so a fresh one is described by its number alone
@@ -202,38 +213,21 @@ def clean_text(raw, limit):
     return s.encode("utf-8")[:limit].decode("utf-8", "ignore")
 
 
-class Msg(RNS.MessageBase):
-    """One reliable channel message carrying a batch of frames."""
-    MSGTYPE = 0x0101
-
-    def __init__(self, data=b""):
-        self.data = data
-
-    def pack(self):
-        return self.data
-
-    def unpack(self, raw):
-        self.data = raw
-
-
-ACK_AIR = 115           # bytes on the air for the acknowledgement Reticulum sends back per packet
-
-
 def air_size(n):
-    """Bytes on the air for one packet carrying n bytes of ours: Reticulum's header, the link
-    encryption (which pads to 16-byte blocks) and the channel envelope all ride along."""
-    return 67 + 16 * ((n + 6) // 16 + 1)
+    """Bytes on the air for one link packet carrying n bytes of ours: Reticulum's 19-byte
+    header plus the link encryption (a 16-byte IV, 16-byte blocks, a 32-byte signature)."""
+    return 67 + 16 * (n // 16 + 1)
 
 
 def category(op, loading=False):
     """Which line of the traffic breakdown a message belongs on (see CATEGORIES)."""
     if op in (C_WALK, S_WALK):
         return 0
-    if op in (C_CHAT, S_CHAT, S_WHISPER, S_NOTICE, C_CMD):
+    if op in (C_CHAT, S_CHAT, S_WHISPER, S_NOTICE, C_CMD, C_BOARD, S_NOTE):
         return 1
-    if op in (S_ROOM, S_SAME, C_GOTO) or (loading and op in (S_FURNI, S_PAINT, S_PORTAL, S_JOIN)):
+    if op in (S_ROOM, S_SAME, C_GOTO) or (loading and op in (S_FURNI, S_PAINT, S_PORTAL, S_JOIN, S_SIGN)):
         return 3
-    if op in (C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE) \
+    if op in (C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE, C_SIGN) \
             or (op in BUMPS and op != S_JUKE):
         return 2
     if op in (S_JOIN, S_LEAVE):
@@ -251,26 +245,50 @@ CATEGORIES = ["movement", "chat and commands", "building", "entering rooms", "pe
               "room and friend lists", "games", "avatars and music", "connecting"]
 
 
-class Outbox:
-    """Queue of frames sent over a reliable Reticulum channel.
+class Wire:
+    """Reliable, ordered delivery of frames over a Reticulum link, built to be cheap on LoRa.
 
-    Every packet costs at least 83 bytes on the air plus a 115-byte acknowledgement, however
-    little it carries, so small messages are held for a short batching window and sent
-    together. The window follows the link: about 0.15 s on a fast link, up to 1 s over LoRa."""
+    Reticulum's own reliable channel answers every packet with a 115-byte proof. This sends
+    plain link packets instead and acknowledges them itself: each data packet carries a
+    sequence number and "I have everything before N" (2 bytes), so in a two-way exchange the
+    acknowledgements ride along for free. When there is nothing to send back, one small
+    packet acknowledges everything received so far.
+
+    Packet layout:  data: [0][seq][ack] + frames      bare acknowledgement: [1][ack]
+
+    Every packet costs at least 83 bytes on the air however little it carries, so small
+    messages are also held for a short batching window and sent together. The window follows
+    the link: about 0.15 s on a fast link, up to 1 s over LoRa.
+
+    Not thread-safe by design: add(), pump() and receive() are all called from one thread."""
+
+    UNACKED = 4             # data packets allowed in flight
+    TRIES = 8               # resends before the link is given up on
 
     def __init__(self, link, window=None):
         self.link = link
-        self.channel = link.get_channel()
-        self.channel.register_message_type(Msg)
         self.queue = []
         self.fixed = window         # None = follow the link's round-trip time
         self.first_at = 0.0         # when the oldest waiting frame was queued
-        self.sent = self.packets = self.air = 0
+        self.next_seq = 0
+        self.flying = {}            # seq -> [payload, time sent, resends so far]
+        self.expected = 0           # next sequence number we want from the other side
+        self.ahead = {}             # packets that arrived early, waiting for a gap to fill
+        self.owe_ack = None         # since when we have owed an acknowledgement
+        self.sent = self.packets = self.air = self.resent = 0
+        self.rx_packets = self.rx_air = 0
 
     def window(self):
         if self.fixed is not None:
             return self.fixed
         return min(1.0, 0.15 + (self.link.rtt or 0))
+
+    def ack_delay(self):
+        """How long to wait for something to send back before acknowledging on its own."""
+        return 2 * self.window() + 0.2
+
+    def resend_after(self, tries):
+        return (3 * (self.link.rtt or 0) + self.ack_delay() + self.window() + 0.5) * 1.5 ** tries
 
     def add(self, f, replace=None):
         if replace:                       # drop a queued frame this one supersedes
@@ -279,22 +297,69 @@ class Outbox:
             self.first_at = time.time()
         self.queue.append(f)
 
-    def pump(self):
-        if not self.queue:
-            return
-        if time.time() - self.first_at < self.window() and sum(map(len, self.queue)) < MAX_PACKET:
-            return                        # still inside the batching window
+    def _send(self, raw):
         try:
-            while self.queue and self.channel.is_ready_to_send():
+            RNS.Packet(self.link, raw, create_receipt=False).send()
+        except Exception as e:            # link went away mid-send
+            RNS.log(f"send failed: {e}", RNS.LOG_DEBUG)
+        self.packets += 1
+        self.air += air_size(len(raw))
+
+    def pump(self):
+        now = time.time()
+        for seq, (payload, at, tries) in list(self.flying.items()):
+            if now - at >= self.resend_after(tries):
+                if tries >= self.TRIES:
+                    self.flying.clear()
+                    return self.link.teardown()          # nothing is getting through
+                self.flying[seq] = [payload, now, tries + 1]
+                self.resent += 1
+                self._send(bytes([0, seq, self.expected]) + payload)
+                self.owe_ack = None
+        if self.queue and (now - self.first_at >= self.window() or sum(map(len, self.queue)) >= MAX_PACKET):
+            while self.queue and len(self.flying) < self.UNACKED:
                 data = b""
                 while self.queue and len(data) + len(self.queue[0]) <= MAX_PACKET:
                     data += self.queue.pop(0)
-                self.channel.send(Msg(data))
+                seq, self.next_seq = self.next_seq, (self.next_seq + 1) % 256
+                self.flying[seq] = [data, now, 0]
                 self.sent += len(data)
-                self.packets += 1
-                self.air += air_size(len(data))
-        except Exception as e:            # link went away mid-send
-            RNS.log(f"channel send failed: {e}", RNS.LOG_DEBUG)
+                self._send(bytes([0, seq, self.expected]) + data)
+                self.owe_ack = None                      # the data packet carried it
+        if self.owe_ack is not None and now - self.owe_ack >= self.ack_delay():
+            self._send(bytes([1, self.expected]))
+            self.owe_ack = None
+
+    def _acked(self, ack):
+        for seq in list(self.flying):
+            if (ack - seq - 1) % 256 < 127:              # everything before `ack` has arrived
+                del self.flying[seq]
+
+    def receive(self, raw):
+        """Take one packet off the link; return the payloads now deliverable, in order."""
+        self.rx_packets += 1
+        self.rx_air += air_size(len(raw))
+        out = []
+        if len(raw) >= 2 and raw[0] == 1:
+            self._acked(raw[1])
+        elif len(raw) >= 3 and raw[0] == 0:
+            seq, payload = raw[1], bytes(raw[3:])
+            self._acked(raw[2])
+            gap = (seq - self.expected) % 256
+            if gap == 0:
+                out.append(payload)
+                self.expected = (self.expected + 1) % 256
+                while self.expected in self.ahead:
+                    out.append(self.ahead.pop(self.expected))
+                    self.expected = (self.expected + 1) % 256
+                if self.owe_ack is None:
+                    self.owe_ack = time.time()
+            elif gap < 32:
+                self.ahead[seq] = payload                # arrived early: something before it was lost
+                self.owe_ack = 0                         # say so at once
+            else:
+                self.owe_ack = 0                         # a repeat: our acknowledgement was lost
+        return out
 
 
 class Room:
@@ -306,7 +371,8 @@ class Room:
         self.doors = dict(doors or {})   # (x, y) -> target room id
         self.portals = {}                # (x, y) -> (world address bytes, room name)
         self.furni = {}                  # (x, y) -> [item byte, ...] bottom first
-        self.paint = {}                  # (x, y) -> floor colour 1-8
+        self.paint = {}                  # (x, y) -> floor colour 1-16
+        self.signs = {}                  # (x, y) -> text on the sign standing there
         self.style = 0                   # floor colour (bits 0-2) | wall colour (bits 3-5)
         self.track = 0                   # jukebox tune, 0 = off
         self.locked = False
@@ -329,7 +395,8 @@ class Room:
                     doors=[[x, y, t] for (x, y), t in self.doors.items()],
                     portals=[[x, y, a.hex(), n] for (x, y), (a, n) in self.portals.items()],
                     furni=[[x, y, v] for (x, y), v in self.furni.items()],
-                    paint=[[x, y, c] for (x, y), c in self.paint.items()])
+                    paint=[[x, y, c] for (x, y), c in self.paint.items()],
+                    signs=[[x, y, t] for (x, y), t in self.signs.items()])
 
     @classmethod
     def load(cls, rid, d):
@@ -339,6 +406,7 @@ class Room:
         r.portals = {(x, y): (bytes.fromhex(a), n) for x, y, a, n in d["portals"]}
         r.furni = {(x, y): list(v) for x, y, v in d["furni"]}
         r.paint = {(x, y): c for x, y, c in d["paint"]}
+        r.signs = {(x, y): t for x, y, t in d.get("signs", [])}
         return r
 
     # --- geometry -------------------------------------------------------
@@ -365,6 +433,10 @@ class Room:
 
     def count_items(self):
         return sum(len(v) for v in self.furni.values())
+
+    def holds(self, pos, kinds):
+        """Is one of these kinds of item on this tile (at any height)?"""
+        return any(itype(b) in kinds for b in self.furni.get(pos, ()))
 
     def has(self, ftype):
         return any(itype(i) == ftype for v in self.furni.values() for i in v)

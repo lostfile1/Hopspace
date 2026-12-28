@@ -49,6 +49,8 @@ LoRa, add your RNode there (use the legal frequency for your region):
 | Left click a game table | open its board |
 | Type + Enter | chat |
 | `/wave` `/dance` `/jump` | emotes |
+| Buttons top right, or `/heart` `/laugh` `/yes` `/wow` `/sad` `/what` `/clap` `/zzz` | a quick reaction over your head |
+| Left click a notice board or guest book | read the notes; with it open, type and press Enter to leave one |
 | `/w <name> <message>` | whisper to someone anywhere in the world |
 | `/friend <name>` | ask to be friends, or accept their request |
 | `/go <room>`, `/home` | jump to a room by name / to a room you made |
@@ -72,7 +74,7 @@ seats; everyone else in the room can watch.
 |---|---|
 | `/create <name> [w h]` | make an empty room (4-14 tiles a side, up to 3 per person) |
 | `/template <kind> <name>` | make a furnished room: cafe, lounge, arcade, garden or bedroom |
-| Build button, or Tab | enter build mode and choose an item or tool (50 kinds of furniture) |
+| Build button, or Tab | enter build mode and choose an item or tool (53 kinds of furniture) |
 | Right click | place the chosen item, or pick up what is there |
 | Rotate button or Ctrl+R | turn the item you are about to place (the preview turns with it) |
 | Shift+right click, or middle click | turn an item that is already placed |
@@ -84,6 +86,7 @@ seats; everyone else in the room can watch.
 | `/door <room>` then right click | put a door to another room on that tile |
 | `/portal <address> [room]` then right click | put a door to another world |
 | "door" tool on a door | remove it (a room keeps at least one) |
+| `/sign <words>` then right click | put up a sign (on the floor or a table), or reword one |
 | `/delete` | delete the room you are standing in |
 
 You start outside build mode, where right click does nothing, so you can't
@@ -92,7 +95,9 @@ a right click will do. Chairs, sofas, beds and benches face four ways;
 screens, shelves, mirrors and signs show their front in two of the four.
 Small things (lamp, plant, tv, computer, candle, flowers, fish tank, radio,
 teddy, gift, globe) stack on tables, desks, counters and crates. Every new
-room gets a door in the Commons. `/address` shows this world's address so
+room gets a door in the Commons. A sign shows its words when you stand near it
+or point at it. Notice boards and guest books keep the latest 12 notes; you
+can take down your own, and a room's owner can take down any. `/address` shows this world's address so
 others can link to it.
 
 ![Every kind of furniture](screenshots/furniture.png)
@@ -133,21 +138,31 @@ of game data sent and received.
 The **Stats** panel breaks the traffic down by kind (movement, chat, building,
 entering rooms and so on) and estimates what it really cost on the air. That
 estimate matters more than the game-data figure: Reticulum wraps every packet
-in a header and encryption, so a packet costs at least 83 bytes on the air,
-and the other side answers each one with a 115-byte acknowledgement. A 3-byte
-chat line sent alone therefore costs about 200 bytes of airtime.
+in a header and encryption, so a packet costs at least 83 bytes on the air
+however little it carries.
 
-That is why messages are batched. Small messages wait for a short window and
-leave together in one packet. The window follows the link: about 0.15 s on a
-fast link, up to 1 s over LoRa. Your own avatar still moves instantly. In a
-test scene with three people walking and chatting while a fourth decorated,
-one client received:
+Two things keep the packet count down:
 
-| Batching window | Packets | On the air |
-|---|---|---|
-| none | 47 | about 9,900 B |
-| 0.15 s (fast link) | 12 | about 3,200 B |
-| 1 s (LoRa) | 4 | about 1,500 B |
+- **Batching.** Small messages wait for a short window and leave together in
+  one packet. The window follows the link: about 0.15 s on a fast link, up to
+  1 s over LoRa. Your own avatar still moves instantly.
+- **Light acknowledgements.** Reticulum's own reliable channel answers every
+  packet with a 115-byte proof. Hopspace instead numbers its packets and
+  carries "I have everything up to N" in 2 bytes of whatever it sends next,
+  so in a two-way exchange acknowledgements are free; when there is nothing
+  to send back, one 83-byte packet acknowledges everything received so far.
+  Lost packets are resent and delivered in order (`tests/wire_test.py` checks
+  this at up to 30% loss with duplicates and reordering).
+
+A test scene with three people walking and chatting while a fourth decorated,
+as received by one client:
+
+| Setup | On the air |
+|---|---|
+| no batching, Reticulum acknowledgements | about 9,900 B |
+| 0.15 s window, Reticulum acknowledgements | about 3,200 B |
+| 0.15 s window, light acknowledgements | about 1,950 B |
+| 1 s window (LoRa), light acknowledgements | about 875 B |
 
 `/batch <seconds>` sets the window by hand on the client and `/batch auto`
 returns to following the link; the server takes `--batch <seconds>`. The
@@ -166,6 +181,9 @@ its state in `~/.hopspace/world.json` (or the folder given with `--data`).
 - Walking is one 5-byte message (who, from tile, to tile). Every client runs
   the same pathfinder, so nobody streams positions. Your own avatar moves the
   moment you click, without waiting for the radio.
+- A reaction is 3 bytes. A sign's words travel once and are then part of the
+  cached room. A board's notes are only sent when someone opens it, and
+  reopening an unchanged board costs 6 bytes.
 - Placing, rotating or painting is 4 bytes (an item's kind and direction share one byte); an emote or a look change 3-5;
   a game move 4-5 up and 12-27 down.
 - Common chat lines ("hello", "brb", "lol", "thanks" and about 30 more) are
@@ -180,10 +198,10 @@ its state in `~/.hopspace/world.json` (or the folder given with `--data`).
 - Room and friend lists are only sent when you connect or open them.
 - Jukebox music, sound effects, lighting and all art are made by each client.
   Nothing is downloaded.
-- Messages go over a Reticulum Channel, which resends lost packets and keeps
-  them in order. Small messages are held for a short window and sent together,
-  because every packet carries about 200 bytes of overhead and acknowledgement
-  however small it is (see "Watching the radio"). If the link itself drops, the client reconnects and returns you to
+- Delivery is reliable and in order, with lost packets resent, using 2-byte
+  acknowledgements that ride along with other traffic. Small messages are held
+  for a short window and sent together, because every packet costs at least
+  83 bytes on the air however small it is (see "Watching the radio"). If the link itself drops, the client reconnects and returns you to
   the room you were in.
 - Every packet stays under 380 bytes, inside Reticulum's link limit.
 
@@ -197,6 +215,7 @@ the same airtime.
 - `client.py` - the game client
 - `protocol.py` - the wire format both sides share
 - `games.py` - rules for the mini-games (server side)
+- `tests/wire_test.py` - checks the delivery layer on a simulated lossy link
 
 ## License
 

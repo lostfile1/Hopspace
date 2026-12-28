@@ -6,7 +6,7 @@
 
 Prints the world address (destination hash) that clients connect to.
 """
-import argparse, json, os, queue, random, signal, sys, time, traceback
+import argparse, datetime, json, os, queue, random, signal, sys, time, traceback
 import RNS
 import games
 from protocol import *
@@ -25,7 +25,8 @@ def server_fields(r, owner=None, owner_name=""):
     r.owner, r.owner_name = owner, owner_name
     r.builders, r.banned = {}, {}        # identity hash -> name
     r.locked, r.limit = False, 0
-    r.games = {}                         # tile -> tic-tac-toe state
+    r.games = {}                         # tile -> game in progress
+    r.boards = {}                        # tile -> {"v": version, "notes": [[name, key, text, day]]}
     r.commons_door = None                # where this room's door sits in the Commons
     r.template, r.pristine = 0, False    # made from a template and not changed since
     r.quiet, r.was_quiet = "auto", False # slow movement updates: auto / on / off
@@ -35,8 +36,7 @@ def server_fields(r, owner=None, owner_name=""):
 class User:
     def __init__(self, uid, link, window=None):
         self.id, self.link = uid, link
-        self.out = Outbox(link, window)
-        self.rx_packets = self.rx_air = 0
+        self.out = Wire(link, window)
         self.name, self.look, self.ident = None, 0, None
         self.room = None
         self.pos = (1, 1)
@@ -109,6 +109,8 @@ class World:
             if data.get("format", 1) < 2:        # older saves kept the direction in different bits
                 r.furni = {k: [item(b & 31, (b >> 5) & 3) for b in v] for k, v in r.furni.items()}
             r.paint = {(x, y): c for x, y, c in d.get("paint", [])}
+            r.signs = {(x, y): t for x, y, t in d.get("signs", [])}
+            r.boards = {(x, y): {"v": v, "notes": notes} for x, y, v, notes in d.get("boards", [])}
             r.style, r.track = d.get("style", 0), d.get("track", 0)
             r.builders, r.banned = d.get("builders", {}), d.get("banned", {})
             r.locked, r.limit = d.get("locked", False), d.get("limit", 0)
@@ -133,7 +135,9 @@ class World:
                       doors=[[x, y, t] for (x, y), t in r.doors.items()],
                       portals=[[x, y, a.hex(), n] for (x, y), (a, n) in r.portals.items()],
                       furni=[[x, y, v] for (x, y), v in r.furni.items()],
-                      paint=[[x, y, c] for (x, y), c in r.paint.items()])
+                      paint=[[x, y, c] for (x, y), c in r.paint.items()],
+                      signs=[[x, y, t] for (x, y), t in r.signs.items()],
+                      boards=[[x, y, b["v"], b["notes"]] for (x, y), b in r.boards.items()])
                  for r in self.rooms.values() if r.owner]
         tmp = self.state_file + ".tmp"
         with open(tmp, "w") as f:
@@ -215,23 +219,22 @@ class World:
             next((r for r in self.rooms.values() if a and r.name.lower().startswith(a)), None)
 
     # --- link events ----------------------------------------------------
-    # Reticulum calls these from its own threads, sometimes while holding its channel
-    # lock. They only queue work; the game loop in run() is the one thread that touches
+    # Reticulum calls these from its own threads. They only queue work; the game loop in run() is the one thread that touches
     # game state and sends, so the two can never deadlock each other.
     def on_link(self, link):
         user = User(0, link, self.batch)
-        user.out.channel.add_message_handler(lambda m: self.inbox.put(("msg", user, m.data)) or True)
+        link.set_packet_callback(lambda data, packet: self.inbox.put(("msg", user, data)))
         link.set_link_closed_callback(lambda l: self.inbox.put(("closed", user, None)))
         self.inbox.put(("link", user, None))
 
     def tally(self, u):
         """Fold one player's traffic into the world totals (and zero their counters)."""
         o = u.out
-        self.air[0] += o.air + u.rx_packets * ACK_AIR      # our packets, plus our acks for theirs
-        self.air[1] += u.rx_air + o.packets * ACK_AIR
+        self.air[0] += o.air
+        self.air[1] += o.rx_air
         self.air[2] += o.packets
-        self.air[3] += u.rx_packets
-        o.air = o.packets = u.rx_air = u.rx_packets = 0
+        self.air[3] += o.rx_packets
+        o.air = o.packets = o.rx_air = o.rx_packets = 0
 
     def process(self, kind, user, data):
         if kind == "link":
@@ -249,13 +252,12 @@ class World:
                 if user.room in self.rooms:
                     self.update_quiet(self.rooms[user.room])
         elif user.link in self.users:
-            user.rx_packets += 1
-            user.rx_air += air_size(len(data))
-            for op, p in unpack(data):
-                try:
-                    self.handle(user, op, p)
-                except Exception as e:       # one bad message must never stop the world
-                    RNS.log(f"error handling frame {op} from {user.name}: {e!r}")
+            for payload in user.out.receive(data):
+                for op, p in unpack(payload):
+                    try:
+                        self.handle(user, op, p)
+                    except Exception as e:       # one bad message must never stop the world
+                        RNS.log(f"error handling frame {op} from {user.name}: {e!r}")
 
     # --- permissions ----------------------------------------------------
     def is_owner(self, u, room):
@@ -360,7 +362,7 @@ class World:
                 u.look = (p[0] << 16) | (p[1] << 8) | p[2]
                 self.broadcast(u.room, [frame(S_LOOK, bytes([u.id, p[0], p[1], p[2]]))])
         elif op == C_EMOTE:
-            if p[0] <= E_JUMP and u.ready("emote", 0.8, now, 3):
+            if p[0] < E_REACT + len(REACTIONS) and u.ready("emote", 0.8, now, 3):
                 u.emote = E_DANCE if p[0] == E_DANCE else 0
                 self.broadcast(u.room, [frame(S_EMOTE, bytes([u.id, p[0]]))])
         elif op == C_JUKE:
@@ -376,7 +378,9 @@ class World:
             self.create_room(u, p[0], p[1], p[2:])
         elif op == C_DELETE:
             self.delete_room(u)
-        elif op in (C_PLACE, C_PICKUP, C_ROTATE, C_PAINT, C_STYLE, C_WALL, C_DOOR, C_PORTAL):
+        elif op == C_BOARD:
+            self.board(u, room, untile(p[0]), p[1], bytes(p[2:]), now)
+        elif op in (C_PLACE, C_PICKUP, C_ROTATE, C_PAINT, C_STYLE, C_WALL, C_DOOR, C_PORTAL, C_SIGN):
             if u.ready("build", 0.3, now, 30) and self.can_build(u, room):
                 self.build(u, room, op, p, now)
 
@@ -392,24 +396,38 @@ class World:
                 return
             items = room.furni.get(pos)
             taken = pos in room.walls or pos in room.doors or pos in room.portals
-            if op == C_PLACE:
-                ftype = itype(p[0])
-                if ftype not in FURNI or taken or room.count_items() >= MAX_ITEMS:
+            if op in (C_PLACE, C_SIGN):
+                text = clean_text(p[1:], MAX_SIGN) if op == C_SIGN else ""
+                b = item(F_SIGN) if op == C_SIGN else p[0]
+                ftype = itype(b)
+                if op == C_SIGN and (not text or (pos not in room.signs and len(room.signs) >= MAX_SIGNS)):
                     return
-                if items:
+                if op == C_SIGN and items and itype(items[-1]) == F_SIGN:
+                    out = []                                 # a sign is already here: just new words
+                elif ftype not in FURNI or taken or room.count_items() >= MAX_ITEMS:
+                    return
+                elif items:
                     if not room.can_stack(pos, ftype):
                         return
-                    items.append(p[0])
+                    items.append(b)
+                    out = [frame(S_FURNI, bytes([b, t]))]
                 else:
                     standing = any(x.room == room.id and x.current(now) == pos for x in self.users.values())
                     if standing and FURNI[ftype][1]:
                         return
-                    room.furni[pos] = [p[0]]
-                out = frame(S_FURNI, bytes([p[0], t]))
+                    room.furni[pos] = [b]
+                    out = [frame(S_FURNI, bytes([b, t]))]
+                if text:
+                    room.signs[pos] = text
+                    out.append(frame(S_SIGN, bytes([t]) + text.encode()))
             elif op == C_PICKUP:
                 if not items:
                     return
-                items.pop()
+                gone = itype(items.pop())
+                if gone == F_SIGN:
+                    room.signs.pop(pos, None)
+                elif gone in F_NOTES:
+                    room.boards.pop(pos, None)
                 if not items:
                     del room.furni[pos]
                     room.games.pop(pos, None)
@@ -467,8 +485,46 @@ class World:
                     return self.notice(u, f"A room can have {MAX_PORTALS} doors to other worlds at most.")
                 room.portals[pos] = (addr, name)
                 out = frame(S_PORTAL, bytes([t]) + addr + name.encode())
-        self.bump(room)
-        self.broadcast(room.id, [out])
+        frames = out if isinstance(out, list) else [out]
+        for _ in frames:                 # one step of the room's version per message, as clients count
+            self.bump(room)
+        self.broadcast(room.id, frames)
+
+    # --- notice boards and guest books ----------------------------------
+    def note_frames(self, pos, b):
+        t, total = tile(*pos), len(b["notes"])
+        if not total:
+            return [frame(S_NOTE, bytes([t, b["v"], 0, 0]))]
+        return [frame(S_NOTE, bytes([t, b["v"], i, total, day >> 8, day & 255, len(name.encode())])
+                      + name.encode() + text.encode())
+                for i, (name, key, text, day) in enumerate(b["notes"])]
+
+    def board(self, u, room, pos, action, data, now):
+        if not room.holds(pos, F_NOTES):
+            return
+        b = room.boards.setdefault(pos, {"v": 0, "notes": []})
+        if action == 0:                                  # read; data[0] is the version they hold
+            if data and data[0] == b["v"] and b["notes"]:
+                return self.send(u, [frame(S_NOTE, bytes([tile(*pos), b["v"], NOTES_SAME, NOTES_SAME]))])
+        elif action == 1:                                # leave a note
+            text = clean_text(data, MAX_NOTE)
+            if not text or not u.ready("note", 5.0, now, 2):
+                return
+            day = (datetime.date.today() - datetime.date(2026, 1, 1)).days
+            b["notes"] = (b["notes"] + [[u.name, u.ident, text, max(0, day)]])[-MAX_NOTES:]
+        elif action == 2:                                # take a note down
+            if not data or data[0] >= len(b["notes"]):
+                return
+            mine = u.ident and b["notes"][data[0]][1] == u.ident
+            if not (mine or self.is_owner(u, room) or (u.ident and u.ident in room.builders)):
+                return self.notice(u, "You can only take down your own notes.")
+            del b["notes"][data[0]]
+        else:
+            return
+        if action:
+            b["v"] = (b["v"] + 1) % 250
+            self.dirty = True
+        self.send(u, self.note_frames(pos, b))
 
     def bump(self, room):
         """A room changed: move its version on, for it and for everyone watching it live."""
@@ -724,6 +780,8 @@ class World:
                 items = [(b, tile(x, y)) for (x, y), v in sorted(room.furni.items()) for b in v]
                 for i in range(0, len(items), 100):
                     frames.append(frame(S_FURNI, b"".join(bytes(pair) for pair in items[i:i + 100])))
+                for (x, y), text in sorted(room.signs.items()):
+                    frames.append(frame(S_SIGN, bytes([tile(x, y)]) + text.encode()))
             u.cache[room.id] = room.version
         for x in self.users.values():        # the joins end the snapshot; the client's own is always there
             if x.room == room.id and x.name:

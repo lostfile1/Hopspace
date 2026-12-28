@@ -8,7 +8,7 @@ Rooms, Avatar, Friends, Build and Chat have buttons at the top of the window; F1
 Ctrl+1-5 open the same panels.  The Help button (or /help) lists every command.
 Picking something from Build puts you in build mode; Esc or "Exit build" leaves it.
 """
-import argparse, array, json, math, os, queue, random, threading, time, warnings, zlib
+import argparse, array, datetime, json, math, os, queue, random, threading, time, warnings, zlib
 import pygame
 import RNS
 from protocol import *
@@ -57,6 +57,8 @@ HELP = [
     "Build mode: pick a tool (Build, Tab). Right click places. Rotate button or Ctrl+R turns the",
     "  next item; Shift+right-click turns one already placed. Esc leaves build mode.",
     "Owner: /kick /ban /unban /allow /disallow <name>   /lock  /unlock  /limit <n>  /quiet on|off|auto",
+    "Say it small: /heart /laugh /yes /wow /sad /what /clap /zzz (or the buttons, top right).",
+    "/sign <words> then right-click puts up a sign. Click a notice board or guest book to read and write notes.",
     "Just for you: /sound on|off   /light auto|day|dusk|night   /zoom   /mute <name>  /unmute <name>   F11",
     "Radio: the Stats button (F6) shows where the traffic goes.  /batch auto|<seconds> sets the batching window.",
 ]
@@ -158,6 +160,7 @@ class Net:
         self.history = []            # worlds we came from, for /back
         self.pending_room = None     # room to enter after arriving in another world
         self.cache = {}              # room id -> {"v": version, "room": saved copy} for this world
+        self.boards = {}             # "room:tile" -> [version, [[name, day, text]...]] notes we have read
         if configdir is not False:
             self.rns = RNS.Reticulum(configdir)
         # a persistent key proves who you are: your rooms and friends follow it
@@ -195,11 +198,11 @@ class Net:
             self.dest_hash = destination_hash
 
     def cache_file(self):
-        return f"rooms2_{self.name}_{self.dest_hash.hex()}.json"
+        return f"rooms3_{self.name}_{self.dest_hash.hex()}.json"
 
     def save_cache(self):
         if self.dest_hash:
-            save_json(self.cache_file(), self.cache)
+            save_json(self.cache_file(), {"rooms": self.cache, "boards": self.boards})
 
     def connect(self, gen):
         if self.dest_hash is None:
@@ -208,9 +211,11 @@ class Net:
                 time.sleep(0.2)
         h = self.dest_hash
         try:
-            self.cache = {int(k): v for k, v in load_json(self.cache_file(), {}).items()}
+            saved = load_json(self.cache_file(), {})
+            self.cache = {int(k): v for k, v in saved.get("rooms", {}).items()}
+            self.boards = dict(saved.get("boards", {}))
         except (ValueError, AttributeError):
-            self.cache = {}
+            self.cache, self.boards = {}, {}
         tries = 0
         while not RNS.Transport.has_path(h):
             self.status = "finding a path to the world...  (/back to give up)" if self.history else "finding a path to the world..."
@@ -237,10 +242,10 @@ class Net:
         if gen != self.gen:
             return link.teardown()
         self.sent_before = [0, 0, 0]         # bytes, packets, air already counted from this link
-        self.out = Outbox(link, self.batch)
+        self.out = Wire(link, self.batch)
         if hasattr(link, "track_phy_stats"):
             link.track_phy_stats(True)       # ask Reticulum to keep signal strength for this link
-        self.out.channel.add_message_handler(lambda m: self.on_message(m, gen))
+        link.set_packet_callback(lambda data, packet: self.events.put(("raw", (gen, data))))
         self.status = "connected"
         # which rooms we already hold a copy of (3 bytes each), so the server can skip resending them
         known = [(rid, e["v"]) for rid, e in list(self.cache.items())[-80:]]
@@ -257,15 +262,22 @@ class Net:
         self.link = self.out = None
         self.events.put((None, b"lost"))
 
-    def on_message(self, msg, gen):
-        if gen == self.gen:
-            self.rx += len(msg.data)
-            self.packets[1] += 1
-            self.air[1] += air_size(len(msg.data))
-            self.air[0] += ACK_AIR           # we acknowledge every packet we receive
-            for op, p in unpack(msg.data):
-                self.events.put((op, p))
-        return True
+    def poll(self):
+        """Everything that has arrived, as (opcode, payload) pairs in order. Main thread only."""
+        out = []
+        while True:
+            try:
+                kind, data = self.events.get_nowait()
+            except queue.Empty:
+                return out
+            if kind != "raw":
+                out.append((kind, data))                 # (None, reason): the link went away
+            elif data[0] == self.gen and self.out:
+                self.packets[1] += 1
+                self.air[1] += air_size(len(data[1]))
+                for payload in self.out.receive(data[1]):
+                    self.rx += len(payload)
+                    out.extend(unpack(payload))
 
     def send(self, op, payload=b""):
         if self.out:                 # queued here, sent by pump() on the main thread
@@ -279,7 +291,6 @@ class Net:
             self.tx += o.sent - b[0]
             self.packets[0] += o.packets - b[1]
             self.air[0] += o.air - b[2]
-            self.air[1] += (o.packets - b[1]) * ACK_AIR      # the server acknowledges each of ours
             self.sent_before = [o.sent, o.packets, o.air]
 
     def travel(self, dest_hash, room=None, remember=True):
@@ -393,6 +404,8 @@ class Game:
         self.walk_sent = 0
         self.steps = 0
         self.undo = []          # (label, [(op, payload)...], check)
+        self.sign_text = ""     # words the sign tool will put up
+        self.incoming = []      # notes arriving for a board, until the last one lands
         self.door_to = None     # room id the door tool points at
         self.portal_to = None   # (world address, room name) for the world door tool
         self.panel = None       # None | "rooms" | "friends" | "look" | "build" | "chat" | ("game", tile)
@@ -521,11 +534,27 @@ class Game:
         elif op == S_UNFURNI:
             items = r.furni.get(untile(p[0]))
             if items:
-                items.pop()
+                if itype(items.pop()) == F_SIGN:
+                    r.signs.pop(untile(p[0]), None)
                 if not items:
                     del r.furni[untile(p[0])]
                     self.games.pop(untile(p[0]), None)
             self.audio.effect("pop")
+        elif op == S_SIGN:
+            r.signs[untile(p[0])] = bytes(p[1:]).decode("utf-8", "ignore")
+        elif op == S_NOTE:
+            key = f"{r.id}:{p[0]}"
+            if p[3] == 0:
+                self.net.boards[key] = [p[1], []]
+            elif p[3] != NOTES_SAME:
+                n = p[6]
+                if p[2] == 0:
+                    self.incoming = []
+                self.incoming.append([bytes(p[7:7 + n]).decode("utf-8", "ignore"), (p[4] << 8) | p[5],
+                                      bytes(p[7 + n:]).decode("utf-8", "ignore")])
+                if p[2] == p[3] - 1:
+                    self.net.boards[key] = [p[1], self.incoming]
+                    self.net.save_cache()
         elif op == S_ROTATE:
             items = r.furni.get(untile(p[0]))
             if items:
@@ -728,6 +757,14 @@ class Game:
             old = self.room.style
             st = (old & 0x38) | ((old + 1) & 7) if cmd == "floor" else (old & 7) | ((((old >> 3) + 1) & 7) << 3)
             self.build(C_STYLE, bytes([st]), f"{cmd} colour", [(C_STYLE, bytes([old]))])
+        elif cmd in REACTIONS:
+            send(C_EMOTE, bytes([E_REACT + REACTIONS.index(cmd)]))
+        elif cmd == "sign":
+            self.sign_text = clean_text(arg, MAX_SIGN)
+            if not self.sign_text:
+                return self.say("usage: /sign <a few words>   then right-click where the sign should stand")
+            self.sel = self.last_tool = F_SIGN
+            self.say("Right-click a tile, a table or an existing sign to put those words there.")
         elif cmd in ("wave", "dance", "jump"):
             e = {"wave": E_WAVE, "dance": E_DANCE, "jump": E_JUMP}[cmd]
             me = self.users.get(self.me)
@@ -769,7 +806,7 @@ class Game:
         return [(f, pygame.Rect(W // 2 - 190, 138 + i * 26, 380, 24)) for i, f in enumerate(order[:16])]
 
     def tool_rows(self):
-        return [(i, pygame.Rect(W // 2 - 200 + (i % 4) * 101, 134 + (i // 4) * 27, 97, 24)) for i in range(len(TOOLS))]
+        return [(i, pygame.Rect(W // 2 - 200 + (i % 4) * 101, 132 + (i // 4) * 27, 97, 24)) for i in range(len(TOOLS))]
 
     def look_rows(self):
         return [(part, pygame.Rect(W // 2 - 10, 146 + i * 44, 30, 30), pygame.Rect(W // 2 + 150, 146 + i * 44, 30, 30))
@@ -853,6 +890,11 @@ class Game:
             keep = self.BUTTON.collidepoint(pos)
             if keep:
                 self.net.reset_stats()
+        elif isinstance(self.panel, tuple) and self.panel[0] == "board":
+            keep = pygame.Rect(W // 2 - 210, 90, 420, 480).collidepoint(pos)
+            for index, _, _, cross in self.board_rows():
+                if cross.collidepoint(pos):
+                    send(C_BOARD, bytes([tile(*self.panel[1]), 2, index]))
         elif isinstance(self.panel, tuple):
             keep = self.game_click(pos)
         if not keep:
@@ -873,6 +915,19 @@ class Game:
         self.walks.append(t)
         self.net.send(C_WALK, bytes([tile(*t)]))
 
+    def react_bar(self):
+        """Quick reactions, shown top right when not building."""
+        labels = ["<3", "ha", "yes", "wow", ":(", "?", "clap", "zzz"]
+        return [(i, pygame.Rect(W - 10 - (8 - i) * 37, 27, 34, 20), labels[i]) for i in range(8)]
+
+    def board_rows(self):
+        """(index, note, block, delete button) for the newest notes on the open board."""
+        have = self.net.boards.get(f"{self.room.id}:{tile(*self.panel[1])}")
+        notes = have[1] if have else []
+        first = max(0, len(notes) - 8)
+        return [(first + k, note, pygame.Rect(W // 2 - 196, 136 + k * 46, 392, 42), pygame.Rect(W // 2 + 174, 138 + k * 46, 18, 16))
+                for k, note in enumerate(notes[first:])]
+
     def build_bar(self):
         """Buttons shown while a build tool is in hand."""
         return [("rotate", pygame.Rect(W - 250, 27, 116, 20), "Rotate  Ctrl+R"),
@@ -890,6 +945,11 @@ class Game:
             if not self.hinted:
                 self.hinted = True
                 self.say("You're not in build mode. Press the Build button to pick something to place.")
+        elif self.sel == F_SIGN and self.sign_text and not shift and \
+                (not items or itype(items[-1]) == F_SIGN or r.can_stack(t, F_SIGN)):
+            old = r.signs.get(t) if items and itype(items[-1]) == F_SIGN else None
+            self.build(C_SIGN, tb + self.sign_text.encode(), "sign",
+                       [(C_SIGN, tb + old.encode())] if old else [(C_PICKUP, tb)])
         elif self.sel == T_ROTATE or (shift and items):        # turn what is already there
             self.build(C_ROTATE, tb, "rotate", [(C_ROTATE, tb)] * 3)
         elif self.sel == T_WALL:
@@ -941,6 +1001,9 @@ class Game:
                 self.text = ""
                 if line.startswith("/"):
                     self.command(line)
+                elif isinstance(self.panel, tuple) and self.panel[0] == "board":
+                    if line:                                 # with a board open, Enter leaves a note on it
+                        send(C_BOARD, bytes([tile(*self.panel[1]), 1]) + line.encode()[:MAX_NOTE])
                 elif line in PHRASES:
                     send(C_CHAT, bytes([PHRASES.index(line) + 1]))     # one byte on the air
                 elif line:
@@ -987,6 +1050,11 @@ class Game:
             for what, rect, _ in self.build_bar():
                 if rect.collidepoint(e.pos):
                     self.bar_click(what)
+        elif e.type == pygame.MOUSEBUTTONDOWN and self.room and e.button == 1 and self.sel is None and \
+                not self.panel and any(rect.collidepoint(e.pos) for _, rect, _ in self.react_bar()):
+            for i, rect, _ in self.react_bar():
+                if rect.collidepoint(e.pos):
+                    send(C_EMOTE, bytes([E_REACT + i]))
         elif e.type == pygame.MOUSEBUTTONDOWN and self.panel:
             if e.button == 1:
                 self.panel_click(e.pos)
@@ -1006,6 +1074,10 @@ class Game:
                     send(C_GAME, bytes([tile(*t), GAME_QUERY]))
                 elif base == F_JUKEBOX:
                     send(C_JUKE)
+                elif self.room.holds(t, F_NOTES):
+                    self.panel = ("board", t)
+                    have = self.net.boards.get(f"{self.room.id}:{tile(*t)}")
+                    send(C_BOARD, bytes([tile(*t), 0]) + (bytes([have[0]]) if have else b""))
                 elif self.room.walkable(*t):
                     self.walk_to(t)
             elif e.button == 2:
@@ -1263,6 +1335,19 @@ class Game:
             self.box(sx, sy, 4, (120, 90, 60), 12)
             pygame.draw.circle(s, (70, 130, 210), (sx, sy - 14), 8)
             pygame.draw.circle(s, (80, 170, 100), (sx - 2, sy - 16), 4)
+        elif t == F_SIGN:
+            pygame.draw.line(s, (120, 85, 50), (sx, sy + 2), (sx, sy - 22), 3)
+            pygame.draw.rect(s, (205, 170, 110), (sx - 15, sy - 36, 30, 17), border_radius=2)
+            for dy in (-31, -26):
+                pygame.draw.line(s, (120, 85, 50), (sx - 10, sy + dy), (sx + 10, sy + dy), 1)
+        elif t == 51:   # notice board
+            self.side(sx, sy, rot, 2, 0, 14, (120, 85, 50))
+            self.side(sx, sy, rot, 2, 14, 48, (190, 150, 100))
+            for k, colour in enumerate(((250, 245, 220), (200, 230, 250), (250, 210, 220))):
+                self.side(sx, sy, rot, 5 + k * 3, 20 + k * 8, 28 + k * 8, colour)
+        elif t == 52:   # guest book
+            self.box(sx, sy, 4, (150, 60, 70), 10)
+            self.diamond(sx, sy - 5, (245, 240, 225), 12)
         elif t == 2:    # plant
             self.box(sx, sy, 12, (180, 90, 60), 10)
             for dx, dy, r in ((0, -30, 13), (-9, -22, 9), (9, -22, 9)):
@@ -1288,6 +1373,8 @@ class Game:
         skin, hair = SKIN[look & 7], HAIR[(look >> 3) & 7]
         shirt, pants = CLOTH[(look >> 6) & 15], CLOTH[(look >> 10) & 15]
         style, extra = (look >> 14) & 7, (look >> 17) & 7
+        if emote >= E_REACT:            # a reaction is a bubble over the head, drawn separately
+            emote = 0
         age = now - since
         if emote == E_WAVE and age > 2.5 or emote == E_JUMP and age > 0.6:
             emote = 0
@@ -1431,6 +1518,30 @@ class Game:
         for g, rect in self.game_buttons():
             self.button(rect, GAMES[g][0], g == gtype, self.small)
 
+    def draw_board(self):
+        s, t = self.screen, self.panel[1]
+        self.frame_panel("Guest book" if self.room.holds(t, (52,)) else "Notice board")
+        have = self.net.boards.get(f"{self.room.id}:{tile(*t)}")
+        if have is None:
+            s.blit(self.font.render("Reading the notes...", True, (200, 200, 220)), (W // 2 - 190, 146))
+        elif not have[1]:
+            s.blit(self.font.render("No notes yet. Be the first.", True, (200, 200, 220)), (W // 2 - 190, 146))
+        for index, (name, day, text), block, cross in self.board_rows():
+            pygame.draw.rect(s, (58, 46, 92), block, border_radius=6)
+            when = (datetime.date(2026, 1, 1) + datetime.timedelta(days=day)).strftime("%b %d")
+            s.blit(self.small.render(f"{name}  -  {when}", True, (255, 150, 210)), (block.x + 8, block.y + 4))
+            words, lines = text.split(" "), [""]
+            for word in words:                           # wrap to the note's width
+                if self.small.size(lines[-1] + " " + word)[0] > 350 and lines[-1]:
+                    lines.append(word)
+                else:
+                    lines[-1] = (lines[-1] + " " + word).strip()
+            for k, line in enumerate(lines[:2]):
+                s.blit(self.small.render(line, True, (235, 235, 245)), (block.x + 8, block.y + 17 + k * 12))
+            pygame.draw.rect(s, (110, 80, 160) if cross.collidepoint(pygame.mouse.get_pos()) else (80, 64, 120), cross, border_radius=4)
+            s.blit(self.small.render("x", True, (240, 240, 255)), (cross.x + 6, cross.y + 2))
+        s.blit(self.small.render("Type a note in the chat bar and press Enter.  x takes down a note of yours.", True, (170, 170, 190)), (W // 2 - 196, 548))
+
     def link_text(self):
         """Signal bars (1-4) and a short description of the link."""
         net = self.net
@@ -1483,8 +1594,8 @@ class Game:
         rssi, snr, q = net.signal()
         window = net.out.window() if net.out else 0
         notes = [f"Average on the air: {air / mins:.0f} B per minute.",
-                 "Every packet costs at least 83 B on the air, plus a 115 B reply",
-                 "acknowledging it, however little it carries. Fewer, fuller packets save airtime.",
+                 "Every packet costs at least 83 B on the air however little it carries,",
+                 "so messages are batched and acknowledgements ride along with them.",
                  f"Batching window: {window:.2f} s ({self.settings['batch']}).   " +
                  (f"Last action confirmed in {net.delay:.2f} s." if net.delay is not None else "Walk somewhere to time the link."),
                  "Link: " + (link or "not connected") + (f"  quality {q:.0f}%" if q is not None else "") +
@@ -1522,11 +1633,13 @@ class Game:
                 s.blit(self.font.render("Nothing said yet.", True, (200, 200, 220)), (W // 2 - 190, 146))
         elif self.panel == "stats":
             self.draw_stats(now)
+        elif isinstance(self.panel, tuple) and self.panel[0] == "board":
+            self.draw_board()
         elif self.panel == "build":
-            self.frame_panel("Build menu - pick what right-click does", 462)
+            self.frame_panel("Build menu - pick what right-click does", 480)
             for i, rect in self.tool_rows():
                 self.button(rect, TOOLS[i], i == self.sel, self.small)
-            s.blit(self.small.render("Ctrl+R turns the next item.  Ctrl+Z undoes a step.  Esc leaves build mode.", True, (170, 170, 190)), (W // 2 - 200, 528))
+            s.blit(self.small.render("Ctrl+R turns the next item.  Ctrl+Z undoes a step.  Esc leaves build mode.", True, (170, 170, 190)), (W // 2 - 200, 548))
         elif self.panel == "look":
             self.frame_panel("Your avatar", 430)
             look = self.net.look
@@ -1617,7 +1730,9 @@ class Game:
         for u in self.users.values():
             (fx, fy), moving = u.where(now)
             things.append((fx + fy, 1, ("user", u, fx, fy, moving)))
-        names = []
+        names, words, reacts = [], [], []
+        me = self.users.get(self.me)
+        me_tile = me.tile(now) if me else None
         for _, _, th in sorted(things, key=lambda k: (k[0], k[1])):
             if th[0] == "wall":
                 self.box(*self.to_screen(th[1], th[2]), 60, shade(wall, 1.25), 0)
@@ -1629,12 +1744,18 @@ class Game:
                         self.draw_item(sx, sy - lift, b, now)
                     if itype(b) in GLOW or (itype(b) == F_JUKEBOX and r.track):
                         lights.append((sx, sy - lift - GLOW.get(itype(b), 24)))
+                    if itype(b) == F_SIGN and (th[1], th[2]) in r.signs:
+                        near = me_tile and max(abs(me_tile[0] - th[1]), abs(me_tile[1] - th[2])) <= 2
+                        if near or hover == (th[1], th[2]):  # read a sign by standing near it or pointing at it
+                            words.append((r.signs[(th[1], th[2])], sx, sy - lift - 56))
             else:
                 u, fx, fy, moving = th[1:]
                 sx, sy = self.to_screen(fx, fy)
                 sit = not moving and r.seat(u.pos)
                 self.draw_avatar(sx, sy, u.look, now, moving, sit, u.emote, u.emote_start, u.id)
                 names.append((u.name, sx, sy - (8 if sit else 0) + 6, (255, 255, 160) if u.id == self.me else (230, 230, 240)))
+                if u.emote >= E_REACT and now - u.emote_start < 3:
+                    reacts.append((u.emote - E_REACT, int(sx), int(sy) - (8 if sit else 0) - 66))
         if not self.panel:
             self.draw_preview(hover, now)
         tint = self.light()
@@ -1648,6 +1769,23 @@ class Game:
         for name, sx, sy, colour in names:   # after the lighting, so they stay readable
             label = self.small.render(name, True, colour)
             s.blit(label, (int(sx) - label.get_width() // 2, int(sy)))
+        for text, sx, sy in words:           # what a nearby sign says
+            lab = self.small.render(text, True, (60, 40, 20))
+            pygame.draw.rect(s, (240, 220, 170), (sx - lab.get_width() // 2 - 6, sy - 3, lab.get_width() + 12, 18), border_radius=5)
+            pygame.draw.rect(s, (120, 85, 50), (sx - lab.get_width() // 2 - 6, sy - 3, lab.get_width() + 12, 18), 1, border_radius=5)
+            s.blit(lab, (sx - lab.get_width() // 2, sy))
+        for kind, sx, sy in reacts:          # quick reactions over people's heads
+            pygame.draw.rect(s, (255, 255, 255), (sx - 17, sy, 34, 20), border_radius=9)
+            pygame.draw.polygon(s, (255, 255, 255), [(sx - 4, sy + 19), (sx + 4, sy + 19), (sx, sy + 25)])
+            if kind == 0:
+                for dx in (-4, 4):
+                    pygame.draw.circle(s, (235, 60, 90), (sx + dx, sy + 8), 5)
+                pygame.draw.polygon(s, (235, 60, 90), [(sx - 9, sy + 9), (sx + 9, sy + 9), (sx, sy + 18)])
+            else:
+                text, colour = [None, ("ha!", (230, 150, 30)), ("yes!", (50, 160, 90)), ("wow", (200, 80, 200)), (":(", (70, 110, 200)),
+                                ("?", (60, 60, 80)), ("clap", (200, 120, 40)), ("zzz", (110, 110, 150))][kind]
+                lab = self.small.render(text, True, colour)
+                s.blit(lab, (sx - lab.get_width() // 2, sy + 4))
         # door signs: all of them in a small room, only the one you point at when there are many
         crowded = len(r.doors) + len(r.portals) > 4
         signs = [((x, y), f"> {self.roomlist.get(t, ('?',))[0]}", (20, 60, 50)) for (x, y), t in r.doors.items()]
@@ -1720,6 +1858,9 @@ class Game:
         win.blit(self.font.render("> " + self.text + cursor, True, (240, 240, 255)), (10, H - 26))
         if self.sel is None:
             tip = self.small.render("Build button (or Tab) to decorate", True, (130, 130, 160))
+            if r is not None and not self.panel:
+                for i, rect, label in self.react_bar():
+                    self.button(rect, label, False, self.small)
         else:
             tool = TOOLS[self.sel]
             if self.sel == T_DOOR and self.door_to in self.roomlist:
@@ -1744,11 +1885,8 @@ class Game:
         if self.retry_at and now > self.retry_at:
             self.retry_at = 0
             self.net.reconnect(self.retry_room)
-        while True:
-            try:
-                self.handle(*self.net.events.get_nowait())
-            except queue.Empty:
-                break
+        for op, p in self.net.poll():
+            self.handle(op, p)
         for e in pygame.event.get():
             self.on_event(e)
         if self.walks and now - self.walk_sent > 20 and self.room:
