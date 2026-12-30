@@ -12,6 +12,7 @@ import pygame
 import RNS
 import building
 from protocol import *
+from radio import RadioTest, SessionLog, radios, SIZES
 
 W, H = 960, 640
 TW, TH = 32, 16  # half tile width / height
@@ -66,8 +67,9 @@ HELP = [
     "Just for you: /sound on|off  /light auto|day|dusk|night  /weather on|off  /zoom  /mute <name>  /unmute <name>  F11",
     "No connection? The start screen lists your rooms: open one, decorate, and it is uploaded when you connect.",
     "Radio: the Stats button shows where the traffic goes.  /batch auto|<seconds> sets the batching window.",
+    "/radiotest measures loss, delay and speed.  /log on|off keeps a file of link readings;  /log <note> adds a remark.",
 ]
-DEFAULTS = {"sound": True, "light": "auto", "weather": True, "zoom": 1, "muted": [], "batch": "auto",
+DEFAULTS = {"sound": True, "light": "auto", "weather": True, "zoom": 1, "muted": [], "batch": "auto", "log": False,
             "keys": {"rooms": "f1", "avatar": "f2", "friends": "f3", "build": "f4", "chat": "f5", "stats": "f6",
                      "mail": "f7", "worlds": "f8"}}
 PANEL_OF = {"rooms": "rooms", "avatar": "look", "friends": "friends", "build": "build", "chat": "chat", "stats": "stats",
@@ -231,6 +233,7 @@ class Net:
         self.worlds = load_json("worlds.json", {})      # address -> [name, people online, when we last heard it]
         self.worlds_changed = False
         self.ear = None              # listening to the room's shared channel
+        self.test = None             # a radio test, running or finished
         if configdir is not False:
             self.rns = RNS.Reticulum(configdir)
         # a persistent key proves who you are: your rooms and friends follow it
@@ -363,7 +366,7 @@ class Net:
         self.out = Wire(link, self.batch)
         if hasattr(link, "track_phy_stats"):
             link.track_phy_stats(True)       # ask Reticulum to keep signal strength for this link
-        link.set_packet_callback(lambda data, packet: self.events.put(("raw", (gen, data))))
+        link.set_packet_callback(lambda data, packet: self.events.put(("raw", (gen, data, time.time()))))
         self.status = "connected"
         # which rooms we already hold a copy of (3 bytes each), so the server can skip resending them
         known = [(rid, e["v"]) for rid, e in list(self.cache.items())[-80:]]
@@ -399,6 +402,10 @@ class Net:
             elif data[0] == self.gen and self.out:
                 self.packets[1] += 1
                 self.air[1] += air_size(len(data[1]))
+                if data[1][:1] == bytes([ECHO]):
+                    if self.test:
+                        self.test.echo(data[1], data[2], self.signal()[:2])
+                    continue
                 for payload in self.out.receive(data[1]):
                     self.rx += len(payload)
                     for op, p in unpack(payload):
@@ -421,6 +428,8 @@ class Net:
         self.tend_ear()
         if self.out:
             o, b = self.out, self.sent_before
+            if self.test:
+                self.test.step()
             o.pump()
             self.tx += o.sent - b[0]
             self.packets[0] += o.packets - b[1]
@@ -556,6 +565,10 @@ class Game:
         self.edits = {}         # room id -> [[op, hex]...] made offline, not uploaded yet
         self.sent_edits = []    # [mark, payload hex] uploaded, not confirmed yet
         self.edits_for = None   # which world the two above belong to
+        self.test_told = True   # the last radio test's result has been written down
+        self.link_log = None    # SessionLog while /log is on
+        if self.settings["log"]:
+            self.start_log()
         self.typing = False     # touch: the on-screen keyboard is up
         self.press = None       # touch: (time, tile) of a finger resting on the room
         self.door_to = None     # room id the door tool points at
@@ -652,6 +665,49 @@ class Game:
         self.audio.play(room.track, room.tune)
         self.audio.effect("door")
 
+    # --- measuring the radio ------------------------------------------------
+    def start_log(self):
+        try:
+            self.link_log = SessionLog(os.path.join(HOME, "logs"))
+        except OSError as e:
+            return self.say(f"Could not start the log: {e}")
+        self.link_log.write("start", "; ".join(radios(RNS.Transport.interfaces)) or "radio settings not visible from here")
+
+    def readings(self):
+        net = self.net
+        rssi, snr, q = net.signal()
+        return dict(rssi_dbm=rssi, snr_db=snr, quality=q, rtt_s=net.link.rtt if net.link else None, action_delay_s=net.delay,
+                    window_s=net.out.window() if net.out else None, packets_out=net.packets[0], packets_in=net.packets[1],
+                    resent=net.out.resent if net.out else None, air_out=net.air[0], air_in=net.air[1],
+                    people=len(self.users), shared_channel=int(bool(net.ear and net.ear.expected is not None)))
+
+    def note(self, event, detail=""):
+        if self.link_log:
+            self.link_log.write(event, detail, **self.readings())
+
+    def start_test(self):
+        net = self.net
+        if not net.out:
+            return self.say("Connect to a world first.")
+        if net.test and not net.test.done:
+            return self.say("A radio test is already running.")
+        out = net.out
+        net.test, self.test_told = RadioTest(out._send, net.link.rtt), False
+        self.note("test started")
+        self.panel = "radio"
+
+    def finish_test(self):
+        """Write a finished test down once, in the chat log and the session log."""
+        test = self.net.test
+        self.test_told = True
+        for line in test.advice():
+            self.history.append((time.time(), line, (150, 220, 200)))
+        r = test.report()
+        self.note("test result", " ".join(test.advice()))
+        for name, sent, back, rtt in r["sizes"]:
+            self.note("test " + name, f"{back}/{sent} back" + (f", {rtt:.3f} s round trip" if rtt else ""))
+        self.audio.effect("ding")
+
     # --- building with no connection --------------------------------------
     def edits_file(self):
         return f"offline_{self.net.identity.hash.hex()[:12]}_{self.net.dest_hash.hex()}.json"
@@ -743,6 +799,12 @@ class Game:
             self.net.stats["rx"][category(op, self.loading)] += len(p) + 2
         if r is not None and op in BUMPS and not self.loading:
             self.version = (self.version + 1) % 65536     # stays in step with the server's count
+        if op is None:
+            self.note("link lost" if p == b"lost" else "left the world")
+            if self.net.test and not self.net.test.done:
+                self.net.test.done, self.net.test.failed = True, "The link dropped during the test."
+        elif op == S_WELCOME:
+            self.note("connected")
         if op is None and self.offline:
             self.retry_at = now + 3 if p == b"lost" else self.retry_at       # keep building; keep trying to connect
             return
@@ -1070,6 +1132,25 @@ class Game:
                 self.say("Traffic counters reset.")
             else:
                 self.open_panel("stats")
+        elif cmd == "radiotest":
+            self.start_test()
+        elif cmd == "log":
+            if arg.lower() in ("on", "off", ""):
+                on = arg.lower() == "on" if arg else self.link_log is None
+                self.set("log", on)
+                if self.link_log and not on:
+                    self.note("end")
+                    path, self.link_log = self.link_log.path, None
+                    return self.say(f"Log finished: {path}")
+                if on and not self.link_log:
+                    self.start_log()
+                if self.link_log:
+                    self.say(f"Writing link readings to {self.link_log.path} - add remarks with /log <note>")
+            elif self.link_log:
+                self.note("note", clean_text(arg, 200))
+                self.say("Noted in the log.")
+            else:
+                self.say("Turn the log on first: /log on")
         elif cmd == "batch":
             try:
                 value = max(0.0, min(5.0, float(arg)))
@@ -1156,6 +1237,7 @@ class Game:
 
     # --- panels ---------------------------------------------------------
     BUTTON = pygame.Rect(W // 2 - 70, 470, 140, 32)
+    TEST = pygame.Rect(W // 2 + 84, 470, 112, 32)
 
     def room_rows(self):
         rooms = sorted(self.roomlist.items(), key=lambda kv: (-kv[1][1], not kv[1][2], kv[1][0].lower()))
@@ -1344,6 +1426,11 @@ class Game:
             keep = self.BUTTON.collidepoint(pos)
             if keep:
                 self.net.reset_stats()
+            elif self.TEST.collidepoint(pos):
+                return self.start_test()
+        elif self.panel == "radio":
+            if self.BUTTON.collidepoint(pos) and self.net.test and self.net.test.done:
+                return self.start_test()
         elif isinstance(self.panel, tuple) and self.panel[0] == "board":
             keep = pygame.Rect(W // 2 - 210, 90, 420, 480).collidepoint(pos)
             for index, _, _, cross in self.board_rows():
@@ -2200,6 +2287,37 @@ class Game:
                 s.blit(self.small.render(line, True, dim), (x, y))
             y += 15
         self.button(self.BUTTON, "Reset counters")
+        self.button(self.TEST, "Radio test")
+
+    def draw_radio(self, now):
+        s, test = self.screen, self.net.test
+        self.frame_panel("Radio test", 440)
+        x, y, dim, lit = W // 2 - 190, 140, (170, 170, 190), (240, 240, 255)
+        if not test:
+            return
+        total = len(test.plan)
+        pygame.draw.rect(s, (58, 46, 92), (x, y, 380, 14), border_radius=6)
+        pygame.draw.rect(s, (150, 220, 200), (x, y, max(6, 380 * (total if test.done else test.at) // total), 14), border_radius=6)
+        y += 28
+        for text, dx in (("packet", 0), ("on the air", 90), ("came back", 190), ("round trip", 290)):
+            s.blit(self.small.render(text, True, dim), (x + dx, y))
+        for (name, size), (_, sent, back, rtt) in zip(SIZES, test.report()["sizes"]):
+            y += 20
+            for text, dx in ((name, 0), (f"{air_size(size)} B", 90), (f"{back} of {sent}", 190),
+                             ("-" if rtt is None else f"{rtt * 1000:.0f} ms" if rtt < 1 else f"{rtt:.1f} s", 290)):
+                s.blit(self.small.render(text, True, lit), (x + dx, y))
+        y += 32
+        r = test.report()
+        lines = [f"Signal: {r['rssi']:.0f} dBm" + (f", SNR {r['snr']:.1f} dB" if r["snr"] is not None else "")] if r["rssi"] is not None else []
+        lines += test.advice() if test.done else ["Measuring... this takes from a few seconds to two minutes.",
+                                                  "Other people playing at the same time will affect the result."]
+        for line in lines:
+            for part in self.wrap(self.small, line, 380):
+                s.blit(self.small.render(part, True, lit if test.done else dim), (x, y))
+                y += 16
+            y += 6
+        if test.done:
+            self.button(self.BUTTON, "Test again")
 
     def draw_panel(self, now):
         s = self.screen
@@ -2286,6 +2404,8 @@ class Game:
             for n, r in self.editor_buttons():
                 self.button(r, {"play": "Play", "speed": f"Speed {self.melody[0] + 1}/5", "clear": "Clear", "done": "Save"}[n])
             s.blit(self.small.render("One note per column, high notes at the top. 17 bytes on the air.", True, (170, 170, 190)), (W // 2 - 190, 440))
+        elif self.panel == "radio":
+            self.draw_radio(now)
         elif self.panel == "stats":
             self.draw_stats(now)
         elif isinstance(self.panel, tuple) and self.panel[0] == "board":
@@ -2589,6 +2709,10 @@ class Game:
     def step(self):
         now = time.time()
         self.net.pump()
+        if self.net.test and self.net.test.done and not self.test_told:
+            self.finish_test()
+        if self.link_log and self.link_log.due():
+            self.note("reading")
         if self.net.worlds_changed:
             self.net.worlds_changed = False
             save_json("worlds.json", self.net.worlds)
@@ -2624,6 +2748,7 @@ class Game:
         while self.running:
             self.step()
             self.clock.tick(30)
+        self.note("end")
         self.stash()
         self.net.close()
         pygame.quit()

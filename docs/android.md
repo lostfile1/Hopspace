@@ -19,7 +19,7 @@ On Android the client switches to tap controls by itself:
 ## Way 1: a Python app
 
 Install Pydroid 3, install `rns` and `pygame` with its Pip menu, copy
-`client.py`, `protocol.py` and `building.py` into one folder, and run
+`client.py`, `protocol.py`, `building.py` and `radio.py` into one folder, and run
 `client.py`.
 
 ## Way 2: build an app

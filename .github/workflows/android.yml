@@ -24,7 +24,7 @@ jobs:
           pip install buildozer "cython<3"
       - name: Build
         run: |
-          cp client.py protocol.py building.py android/
+          cp client.py protocol.py building.py radio.py android/
           cd android
           yes | buildozer android debug
       - uses: actions/upload-artifact@v4

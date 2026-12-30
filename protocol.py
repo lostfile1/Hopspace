@@ -262,6 +262,9 @@ CATEGORIES = ["movement", "chat and commands", "building", "entering rooms", "pe
               "room and friend lists", "games", "avatars and music", "connecting", "keeping rooms in step"]
 
 
+PROBE, ECHO = 2, 3      # first byte of a radio test packet and of the server's copy sent back
+
+
 class Wire:
     """Reliable, ordered delivery of frames over a Reticulum link, built to be cheap on LoRa.
 
@@ -272,6 +275,7 @@ class Wire:
     packet acknowledges everything received so far.
 
     Packet layout:  data: [0][seq][ack] + frames      bare acknowledgement: [1][ack]
+    Radio test:     [2][run][number][0] + padding, returned as [3][run][number][how many so far]
 
     Every packet costs at least 83 bytes on the air however little it carries, so small
     messages are also held for a short batching window and sent together. The window follows
@@ -294,6 +298,7 @@ class Wire:
         self.owe_ack = None         # since when we have owed an acknowledgement
         self.sent = self.packets = self.air = self.resent = 0
         self.rx_packets = self.rx_air = 0
+        self.probe_run, self.probes, self.probe_log = None, 0, []
 
     def window(self):
         if self.fixed is not None:
@@ -359,6 +364,15 @@ class Wire:
         out = []
         if len(raw) >= 2 and raw[0] == 1:
             self._acked(raw[1])
+        elif len(raw) >= 4 and raw[0] == PROBE:
+            now = time.time()                            # return it at once, but never more than 60 in 2 minutes
+            self.probe_log = [t for t in self.probe_log if now - t < 120]
+            if len(self.probe_log) < 60:
+                self.probe_log.append(now)
+                if raw[1] != self.probe_run:
+                    self.probe_run, self.probes = raw[1], 0
+                self.probes = min(255, self.probes + 1)
+                self._send(bytes([ECHO, raw[1], raw[2], self.probes]) + bytes(raw[4:]))
         elif len(raw) >= 3 and raw[0] == 0:
             seq, payload = raw[1], bytes(raw[3:])
             self._acked(raw[2])

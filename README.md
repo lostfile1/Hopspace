@@ -201,6 +201,20 @@ as received by one client:
 returns to following the link; the server takes `--batch <seconds>`. The
 server also logs its total estimated airtime every 10 minutes.
 
+### Testing a link
+
+`/radiotest`, or the Radio test button in the Stats panel, sends 24 packets of
+three sizes to the server and back. It reports how many were lost and in which
+direction, the round trip for each size, the usable speed, and whether a
+different batching window would help. It takes a few seconds on a fast setting
+and stops after two minutes on a slow one. Run it with nobody else playing.
+
+`/log on` writes the link's readings to a spreadsheet file in
+`~/.hopspace/logs` every 10 seconds, along with test results and dropped
+links. `/log <note>` adds a remark such as "200 m, behind the hill", so you can
+match readings to places later. The file holds no names, chat, keys or
+addresses, other than what you write in your own notes. `/log off` ends it.
+
 ## Keys and ownership
 
 Your key is made on first run and kept in `~/.hopspace/key`. When you connect,
@@ -262,12 +276,14 @@ the same airtime.
 - `server.py` - the world server
 - `client.py` - the game client
 - `protocol.py` - the wire format both sides share
+- `radio.py` - the radio test and the link log
 - `building.py` - rules for changing a room, used by the server and offline building
 - `deploy/`, `docs/` - running a world on a Raspberry Pi
 - `android/` - packaging for the experimental Android app
 - `games.py` - rules for the mini-games (server side)
 - `tests/wire_test.py` - checks the delivery layer on a simulated lossy link
 - `tests/cast_test.py` - the same for room-wide packets
+- `tests/radio_test.py` - checks the radio test against links of known speed and loss
 
 ## License
 
