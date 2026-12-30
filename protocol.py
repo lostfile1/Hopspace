@@ -2,13 +2,13 @@
 
 Designed for LoRa: every message is a few bytes. A packet is a sequence of
 frames, each  [length:1][opcode:1][payload...]  so several small messages can
-share one radio packet. Packets travel over a Reticulum Channel, which resends
-anything the radio loses and keeps messages in order.
+share one radio packet. The Wire class resends anything the radio loses and keeps
+messages in order; Caster and Ear do the same for packets sent once to a whole room.
 
 Nobody ever sends positions per frame: a walk is one 3-byte message and every
 client runs the same pathfinder locally.
 """
-import random, time
+import os, random, time
 from collections import deque
 import RNS
 
@@ -26,20 +26,28 @@ MAX_DOORS = 8
 MAX_PORTALS = 2         # doors to other worlds, per room
 NO_ROOM = 255           # door target meaning "remove this door"
 NTRACKS = 10            # jukebox tunes (0 = off)
+CUSTOM_TRACK = NTRACKS + 1           # the room's own melody
+TUNE_LEN = 16                        # notes in it: 0 = rest, else semitone + 24 (A4 = 24)
+TUNE_STEPS = [0.10, 0.14, 0.18, 0.24, 0.32]      # seconds per note
+MAX_MAIL, MAX_WAITING = 140, 20      # bytes in a letter, letters kept waiting per person
+CAST_AT = 3             # people in a room before its messages are sent once for everybody
+MAX_CAST = 240          # bytes of frames in one room-wide packet
 QUIET_AT = 8            # people in a room before movement updates are slowed
 QUIET_GAP = 8.0         # seconds between movement updates per person in a quiet room
 
 # client -> server
 (C_HELLO, C_WALK, C_CHAT, C_GOTO, C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR,
  C_LIST, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE, C_LOOK, C_EMOTE, C_JUKE, C_GAME, C_CMD,
- C_FRIENDS, C_CACHE, C_SIGN, C_BOARD) = range(1, 25)
+ C_FRIENDS, C_CACHE, C_SIGN, C_BOARD, C_MAIL, C_SWITCH, C_POSTER, C_TUNE, C_BULK, C_HEAR) = range(1, 31)
 # server -> client
 (S_WELCOME, S_ROOM, S_JOIN, S_LEAVE, S_WALK, S_CHAT, S_FURNI, S_UNFURNI, S_ROOMLIST, S_NOTICE,
  S_WALL, S_DOOR, S_STYLE, S_PORTAL, S_PAINT, S_ROTATE, S_LOOK, S_EMOTE, S_JUKE, S_GAME,
- S_WHISPER, S_FRIENDS, S_SAME, S_LOCK, S_QUIET, S_SIGN, S_NOTE) = range(0x81, 0x9C)
+ S_WHISPER, S_FRIENDS, S_SAME, S_LOCK, S_QUIET, S_SIGN, S_NOTE, S_MAIL, S_SWITCH, S_POSTER, S_TUNE,
+ S_BULK, S_CAST, S_HEARD, S_SEQ, S_RECAST) = range(0x81, 0xA5)
 # live messages that change a room's contents: each one moves its version on by exactly one,
 # on the server and on every client in the room, so a cached copy can be checked with 2 bytes
-BUMPS = {S_FURNI, S_UNFURNI, S_ROTATE, S_PAINT, S_STYLE, S_WALL, S_DOOR, S_PORTAL, S_JUKE, S_LOCK, S_SIGN}
+BUMPS = {S_FURNI, S_UNFURNI, S_ROTATE, S_PAINT, S_STYLE, S_WALL, S_DOOR, S_PORTAL, S_JUKE, S_LOCK, S_SIGN,
+         S_SWITCH, S_POSTER, S_TUNE}
 
 # chat lines sent as a single byte
 PHRASES = ["hello", "hi", "hey", "bye", "brb", "back", "lol", "haha", "ok", "yes", "no", "thanks",
@@ -114,7 +122,13 @@ FURNI = {
     50: ("sign", True, False, False, True),
     51: ("notice board", True, False, False, False),
     52: ("guest book", True, False, False, True),
+    53: ("poster", False, False, False, False),
+    54: ("cat basket", False, False, False, False),
+    55: ("dog basket", False, False, False, False),
 }
+F_POSTER, F_CAT, F_DOG = 53, 54, 55
+MAX_POSTERS = 12                        # 8x8 pictures per room, 10 bytes each on the air
+SWITCHABLE = {3, 9, 14, 15, 19, 20, 24, 27, 29, 41, 42, 45, 46, 47}      # things a click turns on and off
 F_SIGN = 50
 F_NOTES = (51, 52)      # things people can leave notes on
 MAX_SIGNS, MAX_SIGN = 20, 48            # signs per room, bytes of text on one
@@ -223,11 +237,14 @@ def category(op, loading=False):
     """Which line of the traffic breakdown a message belongs on (see CATEGORIES)."""
     if op in (C_WALK, S_WALK):
         return 0
-    if op in (C_CHAT, S_CHAT, S_WHISPER, S_NOTICE, C_CMD, C_BOARD, S_NOTE):
+    if op in (C_CHAT, S_CHAT, S_WHISPER, S_NOTICE, C_CMD, C_BOARD, S_NOTE, C_MAIL, S_MAIL):
         return 1
-    if op in (S_ROOM, S_SAME, C_GOTO) or (loading and op in (S_FURNI, S_PAINT, S_PORTAL, S_JOIN, S_SIGN)):
+    if op in (S_CAST, S_HEARD, S_SEQ, S_RECAST, C_HEAR):
+        return 9
+    if op in (S_ROOM, S_SAME, C_GOTO) or (loading and (op in BUMPS or op == S_JOIN)):
         return 3
-    if op in (C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE, C_SIGN) \
+    if op in (C_PLACE, C_PICKUP, C_CREATE, C_DELETE, C_WALL, C_DOOR, C_STYLE, C_PORTAL, C_PAINT, C_ROTATE, C_SIGN,
+              C_SWITCH, C_POSTER, C_TUNE, C_BULK, S_BULK) \
             or (op in BUMPS and op != S_JUKE):
         return 2
     if op in (S_JOIN, S_LEAVE):
@@ -242,7 +259,7 @@ def category(op, loading=False):
 
 
 CATEGORIES = ["movement", "chat and commands", "building", "entering rooms", "people coming and going",
-              "room and friend lists", "games", "avatars and music", "connecting"]
+              "room and friend lists", "games", "avatars and music", "connecting", "keeping rooms in step"]
 
 
 class Wire:
@@ -362,6 +379,153 @@ class Wire:
         return out
 
 
+class Caster:
+    """Server side of room-wide packets: each message is sent once and everybody hears it.
+
+    Plain Reticulum broadcasts are not encrypted and are only heard by direct neighbours, so
+    the packets are encrypted here with a key given to each person in the room over their
+    own link, and only people who have proved that they hear them rely on them (see Ear).
+
+    Packet: encrypted [seq:2] + frames. With no frames it says "the next number is seq",
+    sent after a pause so that nobody misses the end of a burst."""
+
+    KEEP = 64               # packets remembered for anyone who missed one
+
+    def __init__(self, room_id, window=None, send=None):
+        self.room_id, self.fixed = room_id, window
+        self.id, self.key = os.urandom(4), os.urandom(32)
+        self.token = RNS.Cryptography.Token(self.key)
+        self.dest = None
+        if send:
+            self._send = send               # tests supply their own radio
+        else:
+            self.dest = RNS.Destination(None, RNS.Destination.OUT, RNS.Destination.PLAIN, APP_NAME, "cast", self.id.hex())
+        self.queue, self.first_at = [], 0.0
+        self.seq = 0
+        self.history = {}
+        self.tails = []                     # when to repeat "the next number is ..."
+        self.packets = self.air = 0
+
+    def _send(self, raw):
+        try:
+            RNS.Packet(self.dest, self.token.encrypt(raw), create_receipt=False).send()
+        except Exception as e:
+            RNS.log(f"room-wide send failed: {e}", RNS.LOG_DEBUG)
+
+    def transmit(self, raw):
+        self._send(raw)
+        self.packets += 1
+        self.air += air_size(len(raw))
+
+    def add(self, f, replace=None):
+        if replace:
+            self.queue = [q for q in self.queue if not replace(q)]
+        if not self.queue:
+            self.first_at = time.time()
+        self.queue.append(f)
+
+    def probe(self, *delays):
+        self.tails = sorted(self.tails + [time.time() + d for d in delays])
+
+    def flush(self):
+        while self.queue:
+            data = b""
+            while self.queue and len(data) + len(self.queue[0]) <= max(MAX_CAST, len(self.queue[0])):
+                data += self.queue.pop(0)
+            self.history[self.seq] = data
+            self.history.pop((self.seq - self.KEEP) & 0xFFFF, None)
+            self.transmit(self.seq.to_bytes(2, "big") + data)
+            self.seq = (self.seq + 1) & 0xFFFF
+            self.tails = [time.time() + 3, time.time() + 20]
+
+    def pump(self, window):
+        now = time.time()
+        if self.queue and (now - self.first_at >= window or sum(map(len, self.queue)) >= MAX_CAST):
+            self.flush()
+        if self.tails and now >= self.tails[0]:
+            self.tails.pop(0)
+            self.transmit(self.seq.to_bytes(2, "big"))
+
+
+class Ear:
+    """Client side of room-wide packets: puts them in order and notices what is missing.
+
+    Nothing is delivered until start(): the server says from which number on our own link
+    no longer carries the room's messages."""
+
+    def __init__(self, room_id, cast_id, key):
+        self.room_id, self.id = room_id, cast_id
+        self.token = RNS.Cryptography.Token(key)
+        self.heard = self.told = False
+        self.expected = None
+        self.early, self.recent = {}, {}
+        self.upto = None            # the server has sent everything before this number
+        self.asked, self.asked_for = 0.0, None
+
+    def _behind(self):
+        return self.expected is not None and self.upto is not None and 0 < (self.upto - self.expected) & 0xFFFF < 0x8000
+
+    def _know(self, nxt):
+        if self.upto is None or 0 < (nxt - self.upto) & 0xFFFF < 0x8000:
+            self.upto = nxt
+            if not self._behind():
+                self.asked = 0.0
+
+    def _drain(self):
+        out = []
+        while self.expected in self.early:
+            out.append(self.early.pop(self.expected))
+            self.expected = (self.expected + 1) & 0xFFFF
+        return out
+
+    def decrypt(self, data):
+        try:
+            return self.token.decrypt(data)
+        except Exception:
+            return None                      # not for us, or damaged
+
+    def take(self, raw):
+        """One decrypted packet; returns the payloads now deliverable, in order."""
+        self.heard = True
+        seq, payload = int.from_bytes(raw[:2], "big"), bytes(raw[2:])
+        if not payload:
+            self._know(seq)
+            return []
+        self.recent[seq] = payload
+        self.recent.pop((seq - 64) & 0xFFFF, None)
+        self._know((seq + 1) & 0xFFFF)
+        if self.expected is None or (seq - self.expected) & 0xFFFF < 0x8000:
+            self.early[seq] = payload
+        return self._drain() if self.expected is not None else []
+
+    def start(self, seq):
+        self.expected, self.upto = seq, seq
+        self.early = {s: d for s, d in {**self.recent, **self.early}.items() if (s - seq) & 0xFFFF < 0x8000}
+        for s in self.early:
+            self._know((s + 1) & 0xFFFF)
+        return self._drain()
+
+    def hold(self):
+        self.expected = None
+
+    def missing(self, retry):
+        """(first missing number, how many) when it is time to ask the server again, else None."""
+        now = time.time()
+        if not self._behind():
+            self.asked = 0.0
+            return None
+        if not self.asked or self.asked_for != self.expected:       # a different gap: ask about it soon
+            self.asked_for = self.expected
+            self.asked = now + 0.3 - retry   # give a late packet a moment to turn up
+        if now - self.asked < retry:
+            return None
+        self.asked = now
+        n = 0
+        while n < 255 and (self.expected + n) & 0xFFFF != self.upto and (self.expected + n) & 0xFFFF not in self.early:
+            n += 1
+        return self.expected, n
+
+
 class Room:
     """Room geometry + contents. Used identically on both sides."""
 
@@ -373,6 +537,9 @@ class Room:
         self.furni = {}                  # (x, y) -> [item byte, ...] bottom first
         self.paint = {}                  # (x, y) -> floor colour 1-16
         self.signs = {}                  # (x, y) -> text on the sign standing there
+        self.posters = {}                # (x, y) -> (colour, 8 bytes: one per row of the picture)
+        self.off = set()                 # tiles whose lamp, tv, fire... is switched off
+        self.tune = None                 # the room's own melody: speed byte + 16 notes
         self.style = 0                   # floor colour (bits 0-2) | wall colour (bits 3-5)
         self.track = 0                   # jukebox tune, 0 = off
         self.locked = False
@@ -396,7 +563,16 @@ class Room:
                     portals=[[x, y, a.hex(), n] for (x, y), (a, n) in self.portals.items()],
                     furni=[[x, y, v] for (x, y), v in self.furni.items()],
                     paint=[[x, y, c] for (x, y), c in self.paint.items()],
-                    signs=[[x, y, t] for (x, y), t in self.signs.items()])
+                    signs=[[x, y, t] for (x, y), t in self.signs.items()], **self.extras())
+
+    def extras(self):
+        return dict(posters=[[x, y, c, d.hex()] for (x, y), (c, d) in self.posters.items()],
+                    off=sorted(self.off), tune=self.tune.hex() if self.tune else None)
+
+    def load_extras(self, d):
+        self.posters = {(x, y): (c, bytes.fromhex(h)) for x, y, c, h in d.get("posters", [])}
+        self.off = {tuple(t) for t in d.get("off", [])}
+        self.tune = bytes.fromhex(d["tune"]) if d.get("tune") else None
 
     @classmethod
     def load(cls, rid, d):
@@ -407,6 +583,7 @@ class Room:
         r.furni = {(x, y): list(v) for x, y, v in d["furni"]}
         r.paint = {(x, y): c for x, y, c in d["paint"]}
         r.signs = {(x, y): t for x, y, t in d.get("signs", [])}
+        r.load_extras(d)
         return r
 
     # --- geometry -------------------------------------------------------
@@ -433,6 +610,19 @@ class Room:
 
     def count_items(self):
         return sum(len(v) for v in self.furni.values())
+
+    def take_top(self, pos):
+        """Remove the top item on a tile, with whatever was attached to it. Returns its kind."""
+        gone = itype(self.furni[pos].pop())
+        if gone == F_SIGN:
+            self.signs.pop(pos, None)
+        elif gone == F_POSTER:
+            self.posters.pop(pos, None)
+        if gone in SWITCHABLE:
+            self.off.discard(pos)
+        if not self.furni[pos]:
+            del self.furni[pos]
+        return gone
 
     def holds(self, pos, kinds):
         """Is one of these kinds of item on this tile (at any height)?"""

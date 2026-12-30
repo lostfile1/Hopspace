@@ -1,0 +1,19 @@
+[Unit]
+Description=Hopspace world server
+After=network.target
+
+[Service]
+User=hopspace
+Group=hopspace
+SupplementaryGroups=dialout
+EnvironmentFile=/etc/hopspace/server.env
+ExecStart=/opt/hopspace/venv/bin/python /opt/hopspace/server.py --name ${WORLD_NAME} --config /etc/hopspace/reticulum --data /var/lib/hopspace
+Restart=always
+RestartSec=10
+StateDirectory=hopspace
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

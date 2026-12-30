@@ -1,0 +1,33 @@
+# Builds an experimental Android app. Start it from the Actions tab ("Run workflow");
+# the finished APK is attached to the run.
+name: Android app
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool libtool-bin pkg-config libffi-dev libssl-dev zlib1g-dev cmake
+          pip install buildozer "cython<3"
+      - name: Build
+        run: |
+          cp client.py protocol.py building.py android/
+          cd android
+          yes | buildozer android debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hopspace-apk
+          path: android/bin/*.apk

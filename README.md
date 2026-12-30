@@ -22,7 +22,11 @@ The client remembers who you are between runs: your name, your avatar, your
 key and the last world address you gave it. `--name <name>` sets the name from
 the command line, `/name <new name>` changes it in the game, and `--any` joins
 the first world heard announcing in place of the remembered one. A server
-announces itself every 5 minutes (`--announce` changes that).
+announces itself every 5 minutes (`--announce` changes that), and the start
+screen and the Worlds panel list every world your client has heard.
+
+To leave a world running on a Raspberry Pi, see `docs/raspberry-pi.md`. For
+Android (experimental), see `docs/android.md`.
 
 Both use your normal Reticulum config (`~/.reticulum/config`). To play over
 LoRa, add your RNode there (use the legal frequency for your region):
@@ -46,10 +50,14 @@ LoRa, add your RNode there (use the legal frequency for your region):
 | Friends button, F3 or Ctrl+3 | friends list; click an online friend to join their room |
 | Build button, F4 or Ctrl+4 | build menu |
 | Chat button, F5 or Ctrl+5 | chat log with timestamps (mouse wheel scrolls) |
+| Mail button, F7 or Ctrl+7 | letters from friends; click one to answer |
+| Worlds button, F8 or Ctrl+8 | every world heard on the air; click one to go there |
 | Stats button, F6 or Ctrl+6 | where the radio traffic is going (see below) |
 | Left click a tile | walk there - you start moving at once |
 | Left click a jukebox | next tune / off (10 tunes; everyone in the room hears it) |
 | Left click a game table | open its board |
+| Left click a lamp, fire, screen, fountain... | turn it on or off for everyone |
+| `/mail <friend> <message>` | write to a friend; it waits for them until they connect |
 | Type + Enter | chat |
 | `/wave` `/dance` `/jump` | emotes |
 | Buttons top right, or `/heart` `/laugh` `/yes` `/wow` `/sad` `/what` `/clap` `/zzz` | a quick reaction over your head |
@@ -78,7 +86,7 @@ seats; everyone else in the room can watch.
 |---|---|
 | `/create <name> [w h]` | make an empty room (4-14 tiles a side, up to 3 per person) |
 | `/template <kind> <name>` | make a furnished room: cafe, lounge, arcade, garden or bedroom |
-| Build button, or Tab | enter build mode and choose an item or tool (53 kinds of furniture) |
+| Build button, or Tab | enter build mode and choose an item or tool (56 kinds of furniture) |
 | Right click | place the chosen item, or pick up what is there |
 | Rotate button or Ctrl+R | turn the item you are about to place (the preview turns with it) |
 | Shift+right click, or middle click | turn an item that is already placed |
@@ -90,6 +98,8 @@ seats; everyone else in the room can watch.
 | `/door <room>` then right click | put a door to another room on that tile |
 | `/portal <address> [room]` then right click | put a door to another world |
 | "door" tool on a door | remove it (a room keeps at least one) |
+| `/poster`, or pick "poster" | draw an 8x8 picture, then right click to hang it |
+| `/tune` | write a 16-note melody for the room's jukebox |
 | `/sign <words>` then right click | put up a sign (on the floor or a table), or reword one |
 | `/delete` | delete the room you are standing in |
 
@@ -105,6 +115,16 @@ can take down your own, and a room's owner can take down any. `/address` shows t
 others can link to it.
 
 ![Every kind of furniture](screenshots/furniture.png)
+
+A cat basket or dog basket brings a pet that wanders the room.
+
+### Building with no connection
+
+The start screen lists your own rooms from the last world you visited. Open
+one and decorate it; your changes are kept on your computer and uploaded in
+as few packets as possible the next time you connect. If someone else changed
+the room meanwhile, whatever still fits is applied and you are told how many
+changes did not.
 
 ## Running your room
 
@@ -126,6 +146,7 @@ These change only your own screen and send nothing.
 | Drag the window edge, F11 | resize (the game scales with it) / full screen |
 | `/zoom`, Ctrl+wheel, Ctrl+plus/minus | zoom the room in and out |
 | `/light auto`, `day`, `dusk`, `night` | lighting; auto follows your clock, and lamps glow at night |
+| `/weather on`, `off` | windows showing the sky: rain, snow and seasons from the clock |
 | `/sound on`, `off` | footsteps, chat and door sounds, jukebox |
 | `/mute <name>`, `/unmute <name>` | hide someone's chat on your side |
 
@@ -145,7 +166,7 @@ estimate matters more than the game-data figure: Reticulum wraps every packet
 in a header and encryption, so a packet costs at least 83 bytes on the air
 however little it carries.
 
-Two things keep the packet count down:
+Three things keep the packet count down:
 
 - **Batching.** Small messages wait for a short window and leave together in
   one packet. The window follows the link: about 0.15 s on a fast link, up to
@@ -157,8 +178,16 @@ Two things keep the packet count down:
   to send back, one 83-byte packet acknowledges everything received so far.
   Lost packets are resent and delivered in order (`tests/wire_test.py` checks
   this at up to 30% loss with duplicates and reordering).
+- **One packet for the whole room.** With three or more people in a room, what
+  happens there is broadcast once instead of being sent to each person. In a
+  two-minute test with six people, everything on the air for the whole room
+  fell from about 42,200 to 12,400 bytes. Each client first proves that it
+  hears the broadcasts; anyone who does not (Reticulum only delivers them to
+  direct neighbours) keeps getting their own copies. Missed packets are
+  noticed by number and repeated (`tests/cast_test.py`).
 
 A test scene with three people walking and chatting while a fourth decorated,
+before room-wide packets were added,
 as received by one client:
 
 | Setup | On the air |
@@ -186,6 +215,14 @@ retires the old connection, so you come back under your own name and no
 
 The server keeps its state in `~/.hopspace/world.json` (or the folder given
 with `--data`).
+
+**Back your key up:** `/backup` in the game, or `python3 client.py --backup-key
+FILE`, writes it to a small text file. `/restore FILE` or `--restore-key FILE`
+brings it back on another computer. Anyone who has that file can be you.
+
+A room's broadcasts are encrypted with a key only the people in that room are
+given, and it is replaced when someone is kicked or banned. Because everyone in
+the room shares it, a modified client could forge messages to the others there.
 
 ## Why it fits on LoRa
 
@@ -225,8 +262,12 @@ the same airtime.
 - `server.py` - the world server
 - `client.py` - the game client
 - `protocol.py` - the wire format both sides share
+- `building.py` - rules for changing a room, used by the server and offline building
+- `deploy/`, `docs/` - running a world on a Raspberry Pi
+- `android/` - packaging for the experimental Android app
 - `games.py` - rules for the mini-games (server side)
 - `tests/wire_test.py` - checks the delivery layer on a simulated lossy link
+- `tests/cast_test.py` - the same for room-wide packets
 
 ## License
 
